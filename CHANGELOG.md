@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 - 2026-12-28
+
+Fixed: **0.2.0 and 0.3.0 could give wrong fuzzy search results when built with Clang 18**, which is the default on Ubuntu 24.04. Some files were missing, others appeared more than once, and with two or more threads the order changed on every run. If you built one of these versions with Clang 18, build again with 0.3.1.
+
+- The cause is a bug in Clang 18: it turns the sum that finds the next slot of a queue into an invalid instruction. Clang 16, 17, 19, 20 and 21 build the old versions correctly. bfff now stores the slot itself, so the sum is gone. Search is as fast as before.
+- Building the file list was not affected, and grep found the same lines as ripgrep in the searches that were compared.
+- CI missed it because the unit tests only ran on the unoptimized build, and because GitHub's own build happened to come out right. The tests now also run on the optimized build, where they fail for 0.3.0 built with an affected Clang.
+
+Checked with Clang 18: the complete output equals fff's on VS Code and Linux, and 9,000 random folders gave no difference.
+
+New: `bench/rivals.py` compares bfff with ripgrep and fzf, and the README has the results, including where bfff loses.
+
 ## 0.3.0 - 2026-12-28
 
 New: a content index, so that a grep reads only the files that can match. The output stays the same.
