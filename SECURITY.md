@@ -27,6 +27,8 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 - `find` and `grep` print control characters in names and lines as `\xNN`.
 - Files over 10 MiB are not searched, and binary detection reads at most 4 KiB of a file.
 - Files and folders that cannot be read are counted and reported, not skipped silently.
+- `grep --indexed` writes one file per searched folder to `~/.cache/bfff` (or `$XDG_CACHE_HOME/bfff`) and nothing anywhere else. The index tells which three-byte sequences a file may contain, so it is as private as the files: only the user can read it (folder 0700, file 0600). It is written to a temporary file, flushed and renamed.
+- A saved index that is cut off, belongs to another folder or has the wrong form is built again. It is believed only for files whose path, size, inode, modification time and change time are the same as when it was built, and never for files that had changed less than two seconds before. `bench/fuzz_saved.py` tries to break this.
 - `bench/hostile.sh` runs bfff on trees, files and queries made to crash, hang or mislead it, and CI runs that script on every change.
 
 ## Limits you should know
@@ -34,6 +36,8 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 - Blood is pre-alpha. Its own policy says that the ownership checker "is early pre-alpha and still accepts some unsafe programs". bfff has no `unsafe` code and no native code of its own, but that is not a proof of memory safety.
 - bfff is not a sandbox. Its one dependency, Blood's `walk`, has file-system and environment access and is allowed to call native code (for a macOS system call that Linux builds do not use).
 - An index out of range or an integer overflow stops the program with exit code 101 instead of corrupting memory. If input can trigger that, it is a bug: please report it.
+- A saved index can miss a change that the file system does not record. That can happen when a program keeps writing to a file through a memory map, or on file systems without reliable change times. Git has the same limit. Without `--indexed` every file is read.
+- A saved index has no checksum. If its bytes are altered on disk without changing its length, it can hide matches.
 - Large files are memory-mapped while they are searched. If another process truncates such a file during a search, bfff can die with a bus error.
 - Names that are not valid UTF-8 are not indexed.
 - Linux on x86-64 with AVX2 is the only tested platform.

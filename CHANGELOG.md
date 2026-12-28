@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+New: a content index, so that a grep reads only the files that can match. The output stays the same.
+
+- `grep --indexed` saves the index in the user's cache folder, and later commands use it. Files that changed since are read as before.
+- `grep --queries FILE --content-index` builds the index in memory for a batch of queries.
+- `index DIR --content-index` prints the size of the index.
+
+Without these options, speed and memory are the same as in 0.2.0. The program grew from 1.03 to 1.10 MB.
+
+Checks: `bench/verify.sh` also compares grep with both kinds of content index to fff, `bench/fuzz_saved.py` changes files and damages indexes behind bfff's back, and `bench/bench.py` measures both programs with a content index.
+
 ## 0.2.0 - 2026-12-28
 
 Faster:

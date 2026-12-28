@@ -4,15 +4,16 @@
   <i>The search core of <a href="https://github.com/dmtrKovalenko/fff">fff</a>, rewritten in <a href="https://github.com/anomalyco/blood">Blood</a> and checked against the original.</i>
 </p>
 
-Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 5,300 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
+Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 6,000 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
 
 On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 5 CPUs](#benchmarks) with 4 threads:
 
-- **Fuzzy file search runs at 1.8–2.9x fff's speed**, because bfff ranks only the files that can still reach the page.
+- **Fuzzy file search runs at 1.7–2.9x fff's speed**, because bfff ranks only the files that can still reach the page.
 - **The index builds at 1.5–2.1x fff's speed**, and the process needs about half the memory.
-- **Grep that has to read every file is about even**: 0.97–1.14x with 4 threads and 0.90–1.08x with one, where fff is up to 11% faster. fff's own plugins find rare words far faster still, because they also index file contents, which bfff does not.
+- **Grep that has to read every file is about even**: 0.97–1.15x with 4 threads and 0.90–1.08x with one, where fff is up to 11% faster.
+- **With a [content index](#content-index), most files need not be read.** fff's plugins always use one; in bfff it is an option. With one on each side, bfff was ready 2.2–2.5x sooner, found the first page at least 1.4x faster, and needed 44 MB instead of 221–275 on VS Code and 104 MB instead of 226–312 on Linux.
 
-This is a port of the search engine, not of the whole product: there is no file watcher, frecency, content index, regex grep, MCP server or editor plugin. Read [what is ported](#what-is-ported) before relying on it.
+This is a port of the search engine, not of the whole product: there is no file watcher, frecency, regex grep, MCP server or editor plugin. Read [what is ported](#what-is-ported) before relying on it.
 
 ---
 
@@ -30,7 +31,7 @@ Needs Blood 0.0.25 (Clang 16+) on Linux x86-64 with AVX2.
 ```sh
 git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
-blood test                      # 27 tests
+blood test                      # 29 tests
 blood build -o bfff-bin         # release build
 ```
 
@@ -51,6 +52,8 @@ Prints `score  match-type  path`. `--current FILE` ranks files near the one you 
 ```
 
 Prints `path:line:column:text`, at most 200 lines per file. `--limit 0` shows every matching line.
+
+To search the same folder often, add `--indexed`. The first such command also saves an index of the files' contents in `~/.cache/bfff`, and later ones read only the files that can match or have changed since. The output is the same. The index is built again when more than 5% of the files have changed; you can delete it at any time.
 
 Both commands take `--limit N` (default: 50) and `--threads N` (default: all cores), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
 
@@ -92,15 +95,15 @@ blood build --pgo use=/tmp/pgo/merged.profdata -o bfff-bin
 
 Every number compares bfff with the real fff, built from the ported revision and called through a small Rust program (`bench/fffref`). Speed is fff's time divided by bfff's: above 1x, bfff is faster.
 
-**Range over 9 runs on 5 different CPUs, both repositories:**
+**Range over 13 runs on 5 different CPUs, both repositories:**
 
 | | 1 thread | 4 threads |
 |---|---:|---:|
-| Fuzzy file search | **2.4–4.2x** | **1.8–2.9x** |
+| Fuzzy file search | **2.4–4.2x** | **1.7–2.9x** |
 | Index build | **1.3–1.6x** | **1.5–2.1x** |
 | Index build, fff told to use every core | – | **1.06–1.60x** |
 | Grep, no match (reads every file) | **0.90–1.00x** | **0.97–1.09x** |
-| Grep, all matches | **0.95–1.08x** | **0.97–1.14x** |
+| Grep, all matches | **0.95–1.08x** | **0.97–1.15x** |
 
 CPUs: AMD EPYC 9V45 (AVX-512); AMD EPYC 9V74 (AVX-512); AMD EPYC 7763 (AVX2); 13th Gen Intel Core i5-13450HX (AVX2); Intel Xeon 6975P-C (AVX-512). The lead in fuzzy search depends on the CPU, and is smallest on the Intel Xeon. Four of the runs used the build before the last fixes, which is just as fast; they are included because the slowest results are among them.
 
@@ -130,21 +133,40 @@ Starting the program, building the index and answering one query:
 
 VS Code ran on AMD EPYC 9V45 96-Core Processor, Linux on AMD EPYC 7763 64-Core Processor.
 
-### Where fff is faster
+### With a content index
 
-fff's Neovim plugin and MCP server also index the *contents* of all files when they start. bfff has no such index. With it, fff takes 311 ms (VS Code) and 1912 ms (Linux) until it is ready, against 46.2 and 164 for bfff, and then answers rare words far faster:
+fff's Neovim plugin and MCP server also index the *contents* of all files when they start, so that a grep reads only files that can match. The tables above are without it. bfff does the same with `--content-index`, in [its own way](#content-index). 4 threads, milliseconds, fff → bfff, with fff using mimalloc as in its releases. VS Code ran on an AMD EPYC 9V45, Linux on an Intel Xeon 6975P-C:
 
-| Grep, first page of 50, 4 threads | VS Code | Linux |
+| | VS Code | Linux |
 |---|---:|---:|
-| A word that is nowhere | 0.38 → 23.8, **0.02x** | 16.2 → 215, **0.08x** |
-| `registerSingleton` | 0.36 → 1.04, **0.35x** | `netif_carrier_off`: 9.67 → 9.47, **1.02x** |
-| `Controller` | 0.34 → 0.28, **1.22x** | 2.53 → 0.91, **2.79x** |
+| Until ready (index of paths and contents; fff also fills its file cache) | 319 → 144, **2.21x** | 1430 → 641, **2.23x** |
+| A word that is nowhere | 0.34 → 0.15, **2.3x** | 14.1 → 0.11, **126x** |
+| `registerSingleton` / `netif_carrier_off` | 0.34 → 0.13, **2.6x** | 9.07 → 0.89, **10x** |
+| The same, mistyped, nowhere | 5.40 → 0.14, **38x** | 69.4 → 0.70, **99x** |
+| `TODO` | 0.47 → 0.13, **3.6x** | 1.41 → 0.038, **37x** |
+| `Controller` | 0.31 → 0.049, **6.3x** | 1.84 → 0.53, **3.5x** |
+| Peak memory | 275 → 44 MB | 312 → 103 MB |
+
+The searches are first pages of 50 matches. Over all five runs (these two, two with the system allocator, one on the laptop), time until ready is 2.16–2.53x and the first page 1.4–173x. The lowest is the word that is nowhere in VS Code on the Xeon, 0.63 → 0.44. The large ratios are mostly differences of a few milliseconds that nobody notices; on Linux, a mistyped word goes from 69 ms to under 1. Five words are a small sample: how long a word takes depends on which files happen to share its groups.
+
+Against fff *with* its index, bfff *without* one is far slower at rare words: 0.02x for a word that is nowhere in VS Code and 0.08x in Linux, on GitHub's machines.
+
+**A saved index.** Milliseconds for a whole `bfff grep` command that looks for a word that is nowhere, 4 threads, lowest and highest of the runs:
+
+| | VS Code | Linux |
+|---|---:|---:|
+| Without an index | 63–93 | 251–369 |
+| With `--indexed` | 33–54 | 95–162 |
+| The command that saves the index | 156–223 | 693–1040 |
+| Size of the index | 15.7 MB | 72.6 MB |
+
+Most of the remaining time goes into walking the folders, which has to happen every time to notice changes.
 
 ### Memory and size
 
-With 4 threads, a process that builds the index and runs one file search peaks at **7.4 MB** on VS Code and **14.9 MB** on Linux. fff takes 13.7 and 28.2 MB with the system allocator, 53.2 and 73.2 MB with mimalloc.
+With 4 threads, a process that builds the index and runs one file search peaks at **7.4–7.7 MB** on VS Code and **14.8–14.9 MB** on Linux. fff takes about 14 and 28 MB with the system allocator, 53–55 and 71–73 MB with mimalloc.
 
-The program is one file of 1.0 MB. The Rust test program is 11.2 MB, but that is not a fair comparison: it includes libgit2, LMDB and the file watcher, for features bfff does not have.
+The program is one file of 1.1 MB. The Rust test program is 11.2 MB, but that is not a fair comparison: it includes libgit2, LMDB and the file watcher, for features bfff does not have.
 
 ### How it was measured
 
@@ -155,7 +177,7 @@ The program is one file of 1.0 MB. The Rust test program is 11.2 MB, but that is
 - Files are in the operating system's cache. fff's frecency, git status and file watcher were off, since bfff has no counterpart.
 - bfff against a copy of itself measures 0.97x to 1.02x on GitHub's machines and 0.96x to 1.03x on the laptop. Differences of that size mean nothing.
 
-The complete tables and the raw data of all nine runs are in [`bench/results`](./bench/results).
+The complete tables and the raw data of all runs are in [`bench/results`](./bench/results). The runs with content indexes are the four in `content-index` and `laptop-vscode-content.json`.
 
 ### Run it yourself
 
@@ -188,7 +210,9 @@ The [Benchmark workflow](./.github/workflows/bench.yml) does the same on GitHub.
 | Grep: file, line, column, offset, highlights and text, page of 50, 1, 2 and 4 threads | 500 queries, identical | 500 queries, identical |
 | Grep, pages of 1 and 1,000 (125 queries) and of 1,000,000 (5 queries), 1, 2 and 4 threads | identical | identical |
 
-It also compares the index on 400 random folder trees with nested and broken repositories, worktrees, submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders and similar input, and checks that it answers in time and says what it could not read.
+The four grep checks also run with `--content-index` and with a saved index (`--indexed`), and must give the same output as fff.
+
+It also compares the index on 400 random folder trees with nested and broken repositories, worktrees, submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders and similar input, and checks that it answers in time and says what it could not read. [`bench/fuzz_saved.py`](./bench/fuzz_saved.py) saves content indexes, then changes the files in ways that are easy to miss (same size and time, swapped, renamed over, linked, rewritten while they are indexed) or damages the index, and compares every grep with one that uses no index.
 
 The queries come from each repository's own paths and contents: substrings, subsequences, typos, case changes, several words, constraints and location suffixes. Queries that bfff rejects (see [what is ported](#what-is-ported)) are left out.
 
@@ -209,6 +233,28 @@ None of this changes the output; the comparison with fff above runs on the final
 | **Folder and text filters compare 32 positions at a time.** | laptop, `src/ !test`, before → after: 1.45 → 0.39 ms |
 
 The bound is the interesting part, because a bound that is too low would silently drop results. `prune.blood` explains why each step can only overestimate, and the tests check on generated paths that no score ever exceeds its bound and that every page is exactly that slice of the full ranking.
+
+</details>
+
+<details id="content-index">
+<summary>
+<h2>The content index</h2>
+</summary>
+
+Both programs can index what is in the files, so that a grep reads only files that may match. fff's plugins always do; with bfff it is an option. The designs differ:
+
+| | fff | bfff |
+|---|---|---|
+| What is indexed | pairs of neighbouring printable bytes, and common pairs that are one byte apart | runs of three bytes of any kind, hashed into 16,384 groups |
+| How it is stored | for each pair, a list of gaps or one bit per file | the same for each group, but in blocks of 1,024 files that are built independently |
+| Which files | up to 2 MiB; larger ones are read by every grep | every file that grep searches (up to 10 MiB) |
+| Files that change | the file watcher updates it | not updated while running; a saved index notices changed files when it is opened |
+
+Runs of three are rarer than pairs, so fewer files are read in vain. The price is size: the index is larger than fff's on Linux.
+
+An index can only rule files out. What remains is searched as usual, so a mistake in the hash can cost time but never a result. The tests build indexes of random files and check that exactly the files without all of a pattern's groups are ruled out.
+
+A saved index stores a 64-bit stamp for each file, made from its path, size, inode, modification time and change time. Files with another stamp, and files that had changed less than two seconds before they were indexed, are always read. [SECURITY.md](./SECURITY.md#limits-you-should-know) names the cases that this cannot notice.
 
 </details>
 
@@ -251,7 +297,7 @@ Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
 | Query syntax | Fuzzy text and multi-part text, `*.ext`, `dir/`, `/dir/`, `!negation`, `type:`, `status:` (parsed), location suffixes (`file:12`, `file(3,4)`), backslash escapes | Glob constraints (`**/*.rs`, `{a,b}`): rejected with an error |
 | Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (64 x u8 lanes and 32 x u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
 | Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
-| Grep | Plain-text mode: smart case, rare-byte SIMD scan, one match per line with every highlight range, 512-byte display cut, 200 matches per file (no limit with `--limit 0`), page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, bigram content index, time budget/abort |
+| Grep | Plain-text mode: smart case, rare-byte SIMD scan, content index (another design than fff's, see [below](#content-index)), one match per line with every highlight range, 512-byte display cut, 200 matches per file (no limit with `--limit 0`), page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, keeping the content index up to date while files change, time budget/abort |
 | Other | Parallel search on `std.tasks` workers | Directory search, mixed search, C/Node/Python/Lua bindings, MCP server, Neovim plugin, Windows and macOS specifics |
 
 Known differences inside the ported area:
@@ -270,6 +316,7 @@ Known differences inside the ported area:
 - `frizbee.blood` - neo_frizbee: prefilter, Smith-Waterman kernels, greedy fallback.
 - `prune.blood` - The scan of eight paths at a time and the upper bounds on scores. Not in fff.
 - `index.blood` - `file_picker.rs` scan, `walk/`, `ignore.rs`: the path arena and file metadata.
+- `content.blood` - The content index, in memory and saved. fff's `index/` with another design.
 - `global_ignore.blood` - Git's `core.excludesFile`, as the `ignore` crate finds and applies it.
 - `query.blood` - `fff-query-parser`: tokens, constraints, location suffixes.
 - `search.blood` - `score.rs`, `index/constraints.rs`, `path_utils.rs`: matching rounds, scoring, top-k.

@@ -14,6 +14,10 @@ pub struct Index {
     pub size: Vec<u64>
     pub mtime: Vec<u64>
     pub binary: Vec<bool>
+    /// Only with `build_stamped`: a hash of each file's path, size, modification time and inode, and
+    /// when the file or its inode was last changed (nanoseconds, 0 if not known).
+    pub stamp: Vec<u64>
+    pub changed: Vec<u64>
     /// Length of the longest path.
     pub longest: u64
     /// Folders that could not be read, and paths too long to index.
@@ -92,6 +96,8 @@ priv struct FoundFile {
     name: u32
     name_len: u16
     binary: bool
+    /// Its entry in `WalkPart.stamps`.
+    stamp: u32
     size: u64
     mtime: u64
 }
@@ -102,6 +108,9 @@ priv struct WalkPart {
     folders: Vec<Folder>
     names: Vec<u8>
     files: Vec<FoundFile>
+    /// If wanted, a hash of what `stat` said about each file, and its time of change.
+    stamps: Vec<(u64, u64)>
+    stamped: bool
     skipped: u64
 }
 
@@ -296,7 +305,9 @@ priv fn walk_folder(root: str, resolved: str, folder: str, git: bool, global: Gl
             size: st.len,
             mtime: if st.modified.ns > 0 { (st.modified.ns / 1_000_000_000).to_u64() } else { 0 },
             binary: is_binary_path(exts, e.path, name),
+            stamp: part.stamps.len().to_u32(),
         })
+        if part.stamped { part.stamps.push((hash_stat(st), if st.changed.ns > 0 { st.changed.ns.to_u64() } else { 0 })) }
         part.names.push_bytes(name)
     }
     part.skipped += w.all_errors().len()
@@ -361,7 +372,39 @@ priv fn in_git_repo(root: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+/// One step of a 64-bit hash.
+@inline(always)
+@overflow(wrap)
+pub fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E3779B97F4A7C15
+    y ^ (y >> 32)
+}
+
+pub fn hash_bytes(text: [u8]) -> u64 {
+    let h = mix(1, text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let x: u64 = 0
+        for k in i..std.num.min(i + 8, text.len()) { x = (x << 8) | text[k].to_u64() }
+        h = mix(h, x)
+        i += 8
+    }
+    h
+}
+
+/// Without the device number, which can be another one after a restart.
+priv fn hash_stat(st: std.sys.Stat) -> u64 {
+    let ns = st.modified.ns
+    let time = if ns >= 0 { ns.to_u64() } else { ~(0 - (ns + 1)).to_u64() }
+    mix(mix(mix(mix(2, st.len), time), st.inode), st.inode_hi)
+}
+
+pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } { build_index(root, false)? }
+
+/// An index with `stamp` and `changed`, as a saved content index needs it.
+pub fn Index.build_stamped(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } { build_index(root, true)? }
+
+priv fn build_index(root: str, stamped: bool) -> Index needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     // a missing or unreadable root is an error, not an empty index
     // (the root itself may be a symbolic link; the walk does not follow any below it)
     let resolved = std.sys.Fs.resolve(root)?
@@ -390,7 +433,7 @@ pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.task
     }
     let _ = hunt.folders.send("")
     let parts: Vec<WalkPart> = std.tasks.run_workers(workers) { w =>
-        let part = WalkPart { paths: [], folders: [], names: [], files: [], skipped: 0 }
+        let part = WalkPart { paths: [], folders: [], names: [], files: [], stamps: [], stamped, skipped: 0 }
         while true {
             let folder = hunt.folders.recv() catch { std.sync.ChannelClosed { .. } => break }
             let _ = hunt.waiting.fetch_sub(1, std.sync.Ordering.Relaxed)
@@ -437,6 +480,8 @@ pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.task
         size: Vec.with_capacity(n),
         mtime: Vec.with_capacity(n),
         binary: Vec.with_capacity(n),
+        stamp: Vec.with_capacity(if stamped { n } else { 0 }),
+        changed: Vec.with_capacity(if stamped { n } else { 0 }),
         longest: 0,
         skipped,
     }
@@ -463,6 +508,11 @@ pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.task
                 ix.size.push(f.size)
                 ix.mtime.push(f.mtime)
                 ix.binary.push(f.binary)
+                if stamped {
+                    let (seen, changed) = part.stamps[f.stamp.to_u64()]
+                    ix.stamp.push(mix(mix(hash_bytes(path), hash_bytes(part.name(f))), seen))
+                    ix.changed.push(changed)
+                }
                 ix.arena.push_bytes(path)
                 ix.arena.push_bytes(part.name(f))
             }

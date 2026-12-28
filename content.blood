@@ -1,0 +1,534 @@
+namespace bfff
+
+// Content index: which files can contain a pattern, so that a grep need not read the others.
+// It takes the place of fff's bigram index (crates/fff-core/src/index), with another design.
+//
+// Every run of three bytes in a file, lower-cased (ASCII), falls into one of `GROUPS` groups by a
+// hash. For each group the index knows the files that have a run of that group. A file can contain
+// a pattern only if it has all groups of the pattern's own runs. Two runs may share a group, and a
+// file may have all runs without having the pattern, so the files that remain are searched as
+// usual: the index never changes a result, as long as the files are the ones it was built from.
+// Runs with a newline are left out, since a pattern has none.
+//
+// Files are taken in blocks of `BLOCK_FILES`, in index order. A block is built by one worker and
+// needs nothing from the others, which bounds the memory a build takes. Within a block a group is
+// stored in the smallest way: not at all if no file has it or nearly all have, as a list of gaps
+// if few have, or else as a bitmap.
+//
+// An index can be saved and used by later processes, which then find out from each file's stamp
+// (path, size, times and inode, see `Index.build_stamped`) which files are still what they were.
+// The others are always candidates.
+
+pub const BLOCK_FILES: u64 = 1024
+const BLOCK_WORDS: u64 = 16
+const GROUP_BITS: u32 = 14
+const GROUPS: u64 = 16384
+const GROUP_WORDS: u64 = 256
+
+// A block is one run of bytes:
+//   128      a bitmap of the files whose contents are not known, which are always candidates
+//   4 * 256  for every 64th group, where its data begins
+//   16384    how each group is stored: `COMMON`, `BITMAP` or the length of its gap list
+//   ...      the bitmaps and gap lists of all groups in order
+const STARTS_AT: u64 = 128
+const KINDS_AT: u64 = 1152
+const DATA_AT: u64 = 17536
+const BITMAP: u64 = 128
+/// Nearly every file has the group, which is not worth storing.
+const COMMON: u64 = 255
+/// A gap list continues after this byte without a file.
+const LONG_GAP: u64 = 255
+
+pub linear struct ContentIndex {
+    /// The blocks, if this process built the index.
+    blocks: Vec<Vec<u8>>
+    /// Or else the saved index and where its blocks are.
+    map: Vec<std.ReadMap>
+    places: Vec<(u64, u64)>
+    /// Where a saved index has each file, or `NO_PLACE`. Empty if all are where they were.
+    place_of: Vec<u32>
+}
+
+const NO_PLACE: u32 = 4294967295
+
+/// The group of a run, whose first byte is in the lowest bits. The multiplier spreads all three
+/// bytes over the top bits.
+@inline(always)
+@overflow(wrap)
+fn group_of(run: u32) -> u64 { (((run << 8) * SPREAD) >> (32 - GROUP_BITS)).to_u64() }
+
+const SPREAD: u32 = 0x9E3779B1
+
+/// Sets the flags of the groups that `text`, which is lower-cased, has. Runs with a newline set
+/// flag `GROUPS`, which means nothing.
+@overflow(wrap)
+priv fn mark_groups(text: [u8], mut flags: [u8; 32768]) {
+    let i: u64 = 0
+    let spread = std.simd.u32x8.splat(SPREAD)
+    let none = std.simd.u32x8.splat(GROUPS.to_u32())
+    let newlines = std.simd.u32x8.splat(0x0A0A0A00)
+    let ones = std.simd.u32x8.splat(0x01010101)
+    let tops = std.simd.u32x8.splat(0x80808080)
+    let low = std.simd.u32x8.splat(0xFF)
+    // the 32 runs that begin in these 32 bytes, in four vectors of every fourth run
+    while i + 35 <= text.len() {
+        for k in 0..4 {
+            let run = std.simd.u32x8.load(text, i + k) << 8
+            // a byte of `x` is zero where the run has a newline
+            let x = (run ^ newlines) | low
+            let broken = ((x - ones) & ~x & tops) != std.simd.u32x8.splat(0)
+            let groups = std.simd.u32x8.to_array(std.simd.u32x8.select(broken, none, (run * spread) >> (32 - GROUP_BITS)))
+            for j in 0..8 {
+                flags[groups[j].to_u64() & 0x7FFF] = 1
+            }
+        }
+        i += 32
+    }
+    while i + 3 <= text.len() {
+        if text[i] != '\n' && text[i + 1] != '\n' && text[i + 2] != '\n' {
+            flags[group_of(text[i].to_u32() | (text[i + 1].to_u32() << 8) | (text[i + 2].to_u32() << 16)) & 0x7FFF] = 1
+        }
+        i += 1
+    }
+}
+
+/// Lower-cases ASCII letters.
+fn lower_all(mut text: [u8]) {
+    let i: u64 = 0
+    while i + 32 <= text.len() {
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(text, i)), mut text, i)
+        i += 32
+    }
+    while i < text.len() {
+        text[i] = lower(text[i])
+        i += 1
+    }
+}
+
+/// Word `w` of the flags as bits. Clears them.
+@inline(always)
+priv fn take_flags(mut flags: [u8; 32768], w: u64) -> u64 {
+    let zero = std.simd.u8x32.splat(0)
+    let lo = std.simd.u8x32.load(flags, w * 64)
+    let hi = std.simd.u8x32.load(flags, w * 64 + 32)
+    let bits = (lo != zero).bitmask().to_u64() | ((hi != zero).bitmask().to_u64() << 32)
+    if bits != 0 {
+        std.simd.u8x32.store(zero, mut flags, w * 64)
+        std.simd.u8x32.store(zero, mut flags, w * 64 + 32)
+    }
+    bits
+}
+
+/// Swaps rows and columns: bit `i` of word `k` becomes bit `k` of word `i`.
+@overflow(wrap)
+priv fn transpose(mut a: [u64; 64]) {
+    let j: u64 = 32
+    let m: u64 = 0x0000_0000_FFFF_FFFF
+    while j != 0 {
+        let base: u64 = 0
+        while base < 64 {
+            for k in base..base + j {
+                let t = ((a[k & 63] >> j) ^ a[(k + j) & 63]) & m
+                a[(k + j) & 63] = a[(k + j) & 63] ^ t
+                a[k & 63] = a[k & 63] ^ (t << j)
+            }
+            base += 2 * j
+        }
+        j = j >> 1
+        m = m ^ (m << j)
+    }
+}
+
+/// One worker's scratch space.
+struct BlockBuilder {
+    flags: [u8; 32768]
+    /// The groups of up to 64 files: for each word of groups, one word per file.
+    rows: Vec<u64>
+    /// The current block's files with each group: `BLOCK_WORDS` words per group.
+    files: Vec<u64>
+    out: Vec<u8>
+}
+
+fn BlockBuilder.new() -> BlockBuilder {
+    BlockBuilder { flags: [0; 32768], rows: Vec.filled(GROUP_WORDS * 64, 0), files: Vec.filled(GROUPS * BLOCK_WORDS, 0), out: [] }
+}
+
+/// Adds the file `at` in the block. `text` is lower-cased.
+fn BlockBuilder.add(mut b: BlockBuilder, at: u64, text: [u8]) {
+    mark_groups(text, mut b.flags)
+    for w in 0..GROUP_WORDS { b.rows[w * 64 + (at & 63)] = take_flags(mut b.flags, w) }
+}
+
+/// Moves `rows` to `files`, where they are the files `word * 64` and up. Clears `rows`.
+fn BlockBuilder.flush(mut b: BlockBuilder, word: u64) {
+    let a: [u64; 64] = [0; 64]
+    for w in 0..GROUP_WORDS {
+        for k in 0..64 {
+            a[k] = b.rows[w * 64 + k]
+            b.rows[w * 64 + k] = 0
+        }
+        transpose(mut a)
+        for k in 0..64 { b.files[(w * 64 + k) * BLOCK_WORDS + word] = a[k] }
+    }
+}
+
+priv fn put_word(mut out: Vec<u8>, x: u64) {
+    for k in 0..8u32 { out.push(((x >> (8 * k)) & 255).to_u8()) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn word_at(data: [u8], at: u64) -> u64 {
+    let b: [u8] = data[at..at + 8]
+    let x: u64 = 0
+    for k in 0..8 { x = x | (b[k].to_u64() << (8 * k)) }
+    x
+}
+
+/// The block in its stored form. `known` files were added. Clears the scratch space.
+fn BlockBuilder.finish(mut b: BlockBuilder, known: u64, unknown: [u64; 16]) -> Vec<u8> {
+    b.out.clear()
+    for w in 0..BLOCK_WORDS { put_word(mut b.out, unknown[w]) }
+    for i in STARTS_AT..DATA_AT { b.out.push(0) }
+    for g in 0..GROUPS {
+        let from = b.out.len()
+        if g % 64 == 0 {
+            for k in 0..4 { b.out[STARTS_AT + g / 16 + k] = (((from - DATA_AT) >> (8 * k)) & 255).to_u8() }
+        }
+        let n: u64 = 0
+        for w in 0..BLOCK_WORDS { n += b.files[g * BLOCK_WORDS + w].popcount() }
+        if n == 0 { continue }
+        let kind = if n * 10 >= known * 9 { COMMON } else { BITMAP }
+        if kind == BITMAP && n < BITMAP {
+            let next: u64 = 0
+            for w in 0..BLOCK_WORDS {
+                let left = b.files[g * BLOCK_WORDS + w]
+                while left != 0 {
+                    let at = w * 64 + left.trailing_zeros()
+                    left = left & (left - 1)
+                    let gap = at - next
+                    while gap >= LONG_GAP {
+                        b.out.push(LONG_GAP.to_u8())
+                        gap -= LONG_GAP
+                    }
+                    b.out.push(gap.to_u8())
+                    next = at + 1
+                }
+            }
+            kind = std.num.min(b.out.len() - from, BITMAP)
+        }
+        if kind == BITMAP {
+            b.out.truncate(from)
+            for w in 0..BLOCK_WORDS { put_word(mut b.out, b.files[g * BLOCK_WORDS + w]) }
+        }
+        b.out[KINDS_AT + g] = kind.to_u8()
+        for w in 0..BLOCK_WORDS { b.files[g * BLOCK_WORDS + w] = 0 }
+    }
+    // no larger than it has to be
+    let exact: Vec<u8> = Vec.with_capacity(b.out.len())
+    exact.push_bytes(b.out)
+    exact
+}
+
+/// Keeps in `left` the files of `block` that have group `g`.
+@overflow(wrap)
+priv fn keep(block: [u8], g: u64, mut left: [u64; 16]) {
+    let kind = block[KINDS_AT + g].to_u64()
+    if kind == COMMON { return }
+    if kind == 0 {
+        for w in 0..BLOCK_WORDS { left[w] = 0 }
+        return
+    }
+    let start = STARTS_AT + (g >> 6) * 4
+    let at = DATA_AT + (block[start].to_u64() | (block[start + 1].to_u64() << 8) | (block[start + 2].to_u64() << 16) | (block[start + 3].to_u64() << 24))
+    for k in KINDS_AT + (g & ~63)..KINDS_AT + g {
+        if block[k].to_u64() != COMMON { at += block[k].to_u64() }
+    }
+    // only a damaged file has data past its end: it then says nothing
+    if at + kind > block.len() { return }
+    let data: [u8] = block[at..at + kind]
+    if kind == BITMAP {
+        for w in 0..BLOCK_WORDS { left[w] = left[w] & word_at(data, w * 8) }
+        return
+    }
+    let have: [u64; 16] = [0; 16]
+    let next: u64 = 0
+    for i in 0..data.len() {
+        next += data[i].to_u64()
+        if data[i].to_u64() == LONG_GAP { continue }
+        have[(next >> 6) & 15] = have[(next >> 6) & 15] | (1 << (next & 63))
+        next += 1
+    }
+    for w in 0..BLOCK_WORDS { left[w] = left[w] & have[w] }
+}
+
+/// Reads all files that a grep may search.
+pub fn ContentIndex.build(ix: Index) -> ContentIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    let count = (ix.count() + BLOCK_FILES - 1) / BLOCK_FILES
+    let next = std.sync.Atomic.new(0u64)
+    let parts: Vec<Vec<(u64, Vec<u8>)>> = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), std.num.max(count, 1))) { w =>
+        let done: Vec<(u64, Vec<u8>)> = []
+        let builder = BlockBuilder.new()
+        let reader = Reader.new(ix)
+        while true {
+            let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if k >= count { break }
+            // the largest files are at the end of the index: begin there
+            let b = count - 1 - k
+            done.push((b, build_block(ix, b * BLOCK_FILES, mut builder, mut reader)))
+        }
+        done
+    }
+    let order: Vec<(u32, u32)> = Vec.filled(count, (0, 0))
+    for p in 0..parts.len() {
+        for i in 0..parts[p].len() { order[parts[p][i].0] = (p.to_u32(), i.to_u32()) }
+    }
+    let blocks: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for b in 0..count { blocks.push(std.mem.take(mut parts[order[b].0.to_u64()][order[b].1.to_u64()].1)) }
+    ContentIndex { blocks, map: Vec.new_linear(), places: [], place_of: [] }
+}
+
+priv fn build_block(ix: Index, first: u64, mut builder: BlockBuilder, mut reader: Reader) -> Vec<u8> needs { std.sys.Fs } {
+    let unknown: [u64; 16] = [0; 16]
+    let known: u64 = 0
+    let count = std.num.min(BLOCK_FILES, ix.count() - first)
+    for at in 0..count {
+        let f = first + at
+        if searchable(ix, f) {
+            if reader.read(ix, f.to_u32()) {
+                reader.fold()
+                builder.add(at, reader.contents())
+                known += 1
+            } else {
+                unknown[at >> 6] = unknown[at >> 6] | (1 << (at & 63))
+            }
+        }
+        if at % 64 == 63 || at + 1 == count { builder.flush(at >> 6) }
+    }
+    builder.finish(known, unknown)
+}
+
+/// The files that may contain `pattern`, one bit each, or nothing if the index cannot tell.
+pub fn ContentIndex.candidates(c: ContentIndex, pattern: [u8]) -> Vec<u64> {
+    let flags: [u8; 32768] = [0; 32768]
+    let text: Vec<u8> = Vec.with_capacity(pattern.len())
+    for i in 0..pattern.len() { text.push(lower(pattern[i])) }
+    mark_groups(text, mut flags)
+    let groups: Vec<u64> = []
+    for w in 0..GROUP_WORDS {
+        let left = take_flags(mut flags, w)
+        while left != 0 {
+            groups.push(w * 64 + left.trailing_zeros())
+            left = left & (left - 1)
+        }
+    }
+    if groups.len() == 0 { return [] }
+    let count = std.num.max(c.blocks.len(), c.places.len())
+    let out: Vec<u64> = Vec.with_capacity(count * BLOCK_WORDS)
+    for b in 0..count {
+        let block: [u8] = if c.map.len() > 0 { c.map[0].view_of()[c.places[b].0..c.places[b].1] } else { c.blocks[b] }
+        let left: [u64; 16] = [std.u64.MAX; 16]
+        for k in 0..groups.len() {
+            keep(block, groups[k], mut left)
+            let any: u64 = 0
+            for w in 0..BLOCK_WORDS { any = any | left[w] }
+            if any == 0 { break }
+        }
+        for w in 0..BLOCK_WORDS { out.push(left[w] | word_at(block, w * 8)) }
+    }
+    if c.place_of.len() == 0 { return out }
+    let moved: Vec<u64> = Vec.filled((c.place_of.len() + 63) / 64, 0)
+    for f in 0..c.place_of.len() {
+        let at = c.place_of[f].to_u64()
+        if at == NO_PLACE.to_u64() || (out[at >> 6] >> (at & 63)) & 1 != 0 { moved[f >> 6] = moved[f >> 6] | (1 << (f & 63)) }
+    }
+    moved
+}
+
+/// Bytes the index takes, in memory or in its file.
+pub fn ContentIndex.bytes(c: ContentIndex) -> u64 {
+    let n: u64 = 0
+    for b in 0..c.blocks.len() { n += c.blocks[b].len() }
+    for m in 0..c.map.len() { n += c.map[m].len() }
+    n
+}
+
+pub fn ContentIndex.close(move c: ContentIndex) {
+    let ContentIndex { map, .. } = move c
+    std.Vec.drain_with(move map) { move m =>
+        let closed = try std.ReadMap.close(move m)
+        let _ = closed.is_ok()
+    }
+}
+
+// --- saved indexes ---
+
+// The file: `MAGIC`, then as 64-bit numbers the length of the file, the number of files and the
+// length of the root's path; the path, filled up with zeros to a multiple of 8; each file's stamp;
+// where each block ends, counted from the first; the blocks.
+const MAGIC: str = "bfffci01"
+/// A file that changed this shortly before it was read could change again without showing it: file
+/// systems count time in steps of up to two seconds. Such files are saved without a stamp.
+const STAMP_STEP: u64 = 2_000_000_000
+
+/// Where the index of the folder `resolved` (an absolute path) is saved: in the user's cache folder.
+pub fn saved_index_path(resolved: str) -> Option<str> needs { std.sys.Env } {
+    let cache = env("XDG_CACHE_HOME")
+    if !cache.starts_with("/") {
+        let home = env("HOME")
+        if !home.starts_with("/") { return .None }
+        cache = std.path.join(home, ".cache")
+    }
+    let hex: [u8] = "0123456789abcdef"
+    let h = hash_bytes(resolved)
+    let name = std.bytes.Bytes.new()
+    for k in 0..16u32 { name.push_byte(hex[(h >> (60 - 4 * k)) & 15]) }
+    .Some("$cache/bfff/${std.text.from_utf8_lossy(name)}.index")
+}
+
+/// What a saved index knows file `f` by, or 0 if that cannot be told: a file is the same as long as
+/// its stamp and the time of its last change are.
+@inline(always)
+priv fn key_of(ix: Index, f: u64) -> u64 { if ix.changed[f] == 0 { 0 } else { mix(ix.stamp[f], ix.changed[f]) } }
+
+priv fn searchable(ix: Index, f: u64) -> bool { !ix.binary[f] && ix.size[f] > 0 && ix.size[f] <= MAX_GREP_FILE_SIZE }
+
+/// Opens the index saved at `path` for the folder `resolved`, if there is one, it is whole, and
+/// most files are still what they were. `ix` is built with `Index.build_stamped`.
+pub fn ContentIndex.open(path: str, resolved: str, ix: Index) -> Option<ContentIndex> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(_) => return .None,
+    }
+    let mapped = try std.sys.Fs.mmap_ro_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let map = match move mapped {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
+    let places: Vec<(u64, u64)> = []
+    let place_of: Vec<u32> = []
+    let good = read_tables(map.view_of(), resolved, ix, mut places, mut place_of)
+    let maps: Vec<std.ReadMap> = Vec.new_linear()
+    maps.push_linear(move map)
+    let c = ContentIndex { blocks: [], map: move maps, places, place_of }
+    if good { return .Some(move c) }
+    ContentIndex.close(move c)
+    .None
+}
+
+priv fn read_tables(data: [u8], resolved: str, ix: Index, mut places: Vec<(u64, u64)>, mut place_of: Vec<u32>) -> bool {
+    let root: [u8] = resolved
+    if data.len() < 32 || !std.slice.eq(data[0..8], MAGIC) || word_at(data, 8) != data.len() { return false }
+    let files = word_at(data, 16)
+    if files > 0xFFFF_FFFE || word_at(data, 24) != root.len() { return false }
+    let count = (files + BLOCK_FILES - 1) / BLOCK_FILES
+    let stamps_at = 32 + (root.len() + 7) / 8 * 8
+    let first = stamps_at + files * 8 + count * 8
+    if data.len() < first || !std.slice.eq(data[32..32 + root.len()], root) { return false }
+    let from = first
+    for b in 0..count {
+        let end = word_at(data, stamps_at + files * 8 + b * 8)
+        if end > data.len() - first || first + end < from + DATA_AT { return false }
+        places.push((from, first + end))
+        from = first + end
+    }
+
+    let n = ix.count()
+    let stamps: [u8] = data[stamps_at..stamps_at + files * 8]
+    let same = n == files
+    let f: u64 = 0
+    while same && f < n {
+        let key = key_of(ix, f)
+        same = key != 0 && key == word_at(stamps, f * 8)
+        f += 1
+    }
+    if same { return true }
+
+    // look the files up by their stamps
+    let bits: u32 = 4
+    while (1u64 << bits.to_u64()) < files * 2 { bits += 1 }
+    let mask = (1u64 << bits.to_u64()) - 1
+    let table: Vec<u32> = Vec.filled(mask + 1, NO_PLACE)
+    for i in 0..files {
+        let key = word_at(stamps, i * 8)
+        if key == 0 { continue }
+        let at = key & mask
+        while table[at] != NO_PLACE && word_at(stamps, table[at].to_u64() * 8) != key { at = (at + 1) & mask }
+        table[at] = i.to_u32()
+    }
+    let lost: u64 = 0
+    let wanted: u64 = 0
+    for i in 0..n {
+        let key = key_of(ix, i)
+        let place = NO_PLACE
+        if key != 0 {
+            let at = key & mask
+            while table[at] != NO_PLACE && word_at(stamps, table[at].to_u64() * 8) != key { at = (at + 1) & mask }
+            place = table[at]
+        }
+        place_of.push(place)
+        if searchable(ix, i) {
+            wanted += 1
+            // (a new index would not know files without a key either)
+            if place == NO_PLACE && key != 0 { lost += 1 }
+        }
+    }
+    // with more than this to read on every search, a new index soon pays off
+    lost <= std.num.max(wanted / 20, 100) && files <= n * 2 + 1000
+}
+
+/// Builds the index of `ix`, which is built with `Index.build_stamped`, and saves it at `path`.
+/// Whether that worked is in `saved`.
+pub fn ContentIndex.build_and_save(path: str, resolved: str, ix: Index, mut saved: bool) -> ContentIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    saved = false
+    // for the user alone: the index tells about the contents of their files
+    let dir = std.path.parent(path) catch { NotFound { .. } => "/" }
+    let made = try std.sys.Fs.make_dir_all(std.path.parent(dir) catch { NotFound { .. } => "/" })
+    let own = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    let _ = made.is_ok() && own.is_ok()
+    let staged = try std.sys.AtomicFile.create(path, 0o600)
+    let file = match move staged {
+        .Ok(f) => f,
+        .Err(_) => return ContentIndex.build(ix),
+    }
+    // files are read after this moment, by the clock that also dates their changes
+    let begun: u64 = 0
+    let stat = try std.sys.Fs.stat_os(std.sys.AtomicFile.temp_path(file))
+    if stat is .Ok(st) {
+        if st.changed.ns > 0 { begun = st.changed.ns.to_u64() }
+    }
+    let c = ContentIndex.build(ix)
+    let root: [u8] = resolved
+    let head: Vec<u8> = []
+    head.push_bytes(MAGIC)
+    let table: Vec<u8> = []
+    for f in 0..ix.count() { put_word(mut table, if ix.changed[f] + STAMP_STEP < begun { key_of(ix, f) } else { 0 }) }
+    let end: u64 = 0
+    for b in 0..c.blocks.len() {
+        end += c.blocks[b].len()
+        put_word(mut table, end)
+    }
+    let padded = (root.len() + 7) / 8 * 8
+    put_word(mut head, 32 + padded + table.len() + end)
+    put_word(mut head, ix.count())
+    put_word(mut head, root.len())
+    head.push_bytes(root)
+    while head.len() < 32 + padded { head.push(0) }
+    head.push_bytes(table)
+    let wrote = try std.sys.AtomicFile.write_all(file, head)
+    let ok = wrote.is_ok()
+    for b in 0..c.blocks.len() {
+        if !ok { break }
+        let more = try std.sys.AtomicFile.write_all(file, c.blocks[b])
+        ok = more.is_ok()
+    }
+    if ok {
+        let done = try std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Ordered)
+        saved = done.is_ok()
+    } else {
+        std.sys.AtomicFile.abort(move file)
+    }
+    c
+}
