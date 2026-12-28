@@ -1,0 +1,6 @@
+/bfff-bin
+/bfff-train
+/bench/fffref/target/
+__pycache__/
+*.profraw
+*.profdata

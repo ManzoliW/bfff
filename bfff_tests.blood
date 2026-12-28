@@ -1,0 +1,194 @@
+namespace bfff
+
+// Unit tests. Expected values come from fff's and frizbee's own test suites where noted;
+// byte-for-byte agreement with the Rust implementation on real repositories is checked
+// separately by bench/verify.sh.
+
+priv fn match_text(needle: str, hay: str, typos: u64, scalar: bool) -> Option<Match> {
+    let arena: Vec<u8> = []
+    arena.push_bytes(hay)
+    for i in 0..ARENA_PAD { arena.push(0) }
+    let m = Matcher.new(needle, typos, fff_scoring(has_uppercase(needle)))
+    m.set_force_scalar(scalar)
+    let x = SwScratch.new()
+    m.match_one(mut x, arena, 0, hay.len(), 0)
+}
+
+priv fn same_match(needle: str, hay: str, typos: u64) -> bool {
+    let a = match_text(needle, hay, typos, false)
+    let b = match_text(needle, hay, typos, true)
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.score == y.score && x.end_col == y.end_col && x.exact == y.exact,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+test "the byte backend is used up to 16 lowercase or 11 mixed-case needle bytes" {
+    assert score_fits_in_u8(16, fff_scoring(false))
+    assert !score_fits_in_u8(17, fff_scoring(false))
+    assert score_fits_in_u8(11, fff_scoring(true))
+    assert !score_fits_in_u8(12, fff_scoring(true))
+}
+
+test "frizbee prefilter membership with two or more typos" {
+    assert match_text("abc", "cba", 2, false).is_some()
+    assert match_text("abcdef", "fcda", 2, false).is_none()
+    assert match_text("hello", "hll", 2, false).is_some()
+    assert match_text("abcdef", "abdf", 2, false).is_some()
+    assert match_text("abc", "c", 2, false).is_some()
+    assert match_text("foo", "fo", 5, false).is_some()
+    assert match_text("abc", "", 3, false).is_some()
+    assert match_text("abc", "", 2, false).is_none()
+}
+
+test "frizbee default scores for exact and prefix matches" {
+    // 12 per matched byte + 12 prefix bonus + 8 exact bonus (no case bonus for lowercase needles)
+    assert match_text("abc", "abc", 2, false) is .Some(m) && m.score == 56 && m.exact && m.end_col == 2
+    // matching `foo` after the `/` delimiter earns the delimiter bonus once
+    assert match_text("foo", "some/long/foo/path", 2, false) is .Some(m) && m.score == 40 && m.end_col == 12
+}
+
+test "SIMD kernels agree with the scalar lane model" {
+    let hays: [str; 9] = [
+        "src/vs/workbench/contrib/chat/browser/chat.contribution.ts",
+        "extensions/typescript-language-features/src/languageFeatures/completions.ts",
+        "a",
+        "README.md",
+        "src/vs/workbench/services/extensions/common/extensionHostManager.ts",
+        "build/lib/stylelint/vscode-known-variables.json",
+        "drivers/net/ethernet/intel/ixgbe/ixgbe_main.c",
+        "Documentation/devicetree/bindings/net/ethernet-controller.yaml",
+        "src/vs/workbench/contrib/notebook/browser/services/notebookEditorServiceImpl.ts",
+    ]
+    let needles: [str; 12] = [
+        "chat", "ts", "workbench", "extensionHost", "srcvsworkbench", "ethernet-controller.yaml",
+        "src/vs/workbench/contrib/chat/browser", "notebookEditorServiceImpl.ts", "ixgbe_main.c",
+        "ExtensionHostManager", "drivers/net/ethernet/intel/ixgbe/ixgbe_main.c", "xq",
+    ]
+    for h in 0..hays.len() {
+        for n in 0..needles.len() {
+            assert same_match(needles[n], hays[h], 2)
+            assert same_match(needles[n], hays[h], 5)
+        }
+    }
+}
+
+test "long needles fall back from the one-plane fast path when scores pass 255" {
+    let path = "src/vs/workbench/contrib/notebook/browser/services/notebookEditorServiceImpl.ts"
+    assert match_text(path, path, 6, false) is .Some(m) && m.exact && m.score > 255
+    assert same_match(path, path, 6)
+}
+
+test "query parser: fff-query-parser's own cases" {
+    let empty = Query.parse("", false)
+    assert empty.parts.len() == 0 && empty.constraints.len() == 0
+    let blank = Query.parse("   ", false)
+    assert blank.parts.len() == 0 && blank.constraints.len() == 0
+    let one = Query.parse("hello", false)
+    assert one.parts.len() == 1 && one.parts[0] == "hello" && !one.is_parts
+    let two = Query.parse("hello world", false)
+    assert two.is_parts && two.parts.len() == 2 && two.parts[1] == "world"
+    let ext = Query.parse("*.rs", false)
+    assert ext.parts.len() == 0 && ext.constraints.len() == 1 && ext.constraints[0].kind is .Extension && ext.constraints[0].text == "rs"
+    let glob = Query.parse("**/*.rs foo", false)
+    assert glob.constraints.len() == 1 && glob.constraints[0].kind is .Glob && glob.constraints[0].text == "**/*.rs"
+    let neg = Query.parse("!test foo", false)
+    assert neg.constraints.len() == 1 && neg.constraints[0].kind is .Text && neg.constraints[0].negate && neg.constraints[0].text == "test"
+    let seg = Query.parse("/src/ foo", false)
+    assert seg.constraints.len() == 1 && seg.constraints[0].kind is .PathSegment && seg.constraints[0].text == "src"
+    let git = Query.parse("status:modified foo", false)
+    assert git.constraints.len() == 1 && git.constraints[0].kind is .GitStatus && git.constraints[0].text == "modified"
+    let ty = Query.parse("type:rust foo", false)
+    assert ty.constraints.len() == 1 && ty.constraints[0].kind is .FileType
+    let complex = Query.parse("src name *.rs !test /lib/ status:modified", false)
+    assert complex.is_parts && complex.parts.len() == 2 && complex.constraints.len() == 4
+    let many = Query.parse("*.rs *.toml !test", false)
+    assert many.constraints.len() == 3
+    // a lone path segment is fuzzy text; a lone negated one is a constraint
+    assert Query.parse("src/", false).parts.len() == 1
+    assert Query.parse("!src/", false).constraints.len() == 1
+    // `!=` and friends stay literal
+    assert Query.parse("a != b", false).parts.len() == 3
+}
+
+test "query parser: location suffixes are cut from the fuzzy text" {
+    assert Query.parse("new_file:12", false).parts[0] == "new_file"
+    assert Query.parse("new_file:12ab", false).parts[0] == "new_file:12ab"
+    assert Query.parse("file:12:4", false).parts[0] == "file"
+    assert Query.parse("file:12-114", false).parts[0] == "file"
+    assert Query.parse("file(12,4)", false).parts[0] == "file"
+    assert Query.parse("search file:12", false).parts[1] == "file"
+    // the grep parser keeps them
+    assert Query.parse("file:12", true).parts[0] == "file:12"
+}
+
+test "constraints: extensions, path segments, negation" {
+    let cs = Query.parse("*.rs src/ !test", false).constraints
+    assert constraints_match(cs, "crates/src/lib.rs", 11)
+    assert constraints_match(cs, "src/main.RS", 4)
+    assert !constraints_match(cs, "src/main.rsx", 4)
+    assert !constraints_match(cs, "lib/main.rs", 4)
+    assert !constraints_match(cs, "src/tests/a.rs", 10)
+    let either = Query.parse("*.rs *.toml x", false).constraints
+    assert constraints_match(either, "Cargo.toml", 0) && constraints_match(either, "a.rs", 0) && !constraints_match(either, "a.md", 0)
+}
+
+test "directory distance: fff's calculate_distance_penalty cases" {
+    let d = Distance.new("examples/user/test/main.rs")
+    assert d.penalty("examples/user/test/") == 0
+    let nested = Distance.new("examples/user/test/subdir/file.rs")
+    assert nested.penalty("examples/user/test/") == -1
+    let sibling = Distance.new("examples/user/test/dir1/file.rs")
+    assert sibling.penalty("examples/user/test/dir2/") == -1
+    let lib = Distance.new("examples/audio-announce/src/lib/audio-announce.rs")
+    assert lib.penalty("examples/audio-announce/src/") == -1
+    let other = Distance.new("examples/audio-announce/src/audio-announce.rs")
+    assert other.penalty("examples/pixel/src/") == -2
+    let root = Distance.new("main.rs")
+    assert root.penalty("src/") == 0
+    let deep = Distance.new("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/file")
+    assert deep.penalty("elsewhere/") == -20
+}
+
+test "literal finder: exact and ASCII case-insensitive" {
+    let text = "let controller = Controller::new(0); // CONTROLLER_x and a long tail so the vector loop runs at least once......"
+    let exact = Finder.new("Controller", false)
+    assert exact.find(text, 0, text.len()) == 17
+    let fold = Finder.new("controller", true)
+    assert fold.find(text, 0, text.len()) == 4
+    assert fold.find(text, 5, text.len()) == 17
+    assert fold.find(text, 18, text.len()) == 40
+    assert fold.find(text, 41, text.len()) == text.len()
+    // a bare `| 0x20` fold would wrongly match `@` with a backtick
+    let sym = Finder.new("a`b", true)
+    assert sym.find("xxA@Bxx-------------------------------------------------------------------", 0, 74) == 74
+}
+
+test "grep line engine: one match per line, 1-based lines, column of the first hit" {
+    let src = "alpha\nbeta needle and needle\n\r\ngamma\nlast needle"
+    let out = GrepLines.new()
+    let n = search_buffer(Finder.new("needle", true), src, src.len(), 0, 7, 0, 0, mut out)
+    assert n == 2 && out.matches.len() == 2
+    let a = out.matches[0]
+    assert a.line == 2 && a.col == 5 && a.byte_offset == 6 && a.file == 7
+    assert std.slice.eq(out.line(a), "beta needle and needle")
+    assert a.span_count == 2 && out.span_start(a, 0) == 5 && out.span_start(a, 1) == 16
+    let b = out.matches[1]
+    assert b.line == 5 && b.col == 5 && b.byte_offset == 37 && std.slice.eq(out.line(b), "last needle")
+    let capped = GrepLines.new()
+    assert search_buffer(Finder.new("needle", true), src, src.len(), 1, 7, 0, 0, mut capped) == 1
+    // overlapping occurrences are all reported, like fff's `for_each_occurrence`
+    let over = GrepLines.new()
+    assert search_buffer(Finder.new("aa", true), "xaaax", 5, 0, 0, 0, 0, mut over) == 1
+    assert over.matches[0].span_count == 2 && over.span_start(over.matches[0], 1) == 2
+}
+
+test "grep text: backslash escapes and constraint-only queries" {
+    assert std.slice.eq(Query.parse("\\*.rs", true).grep_text(), "*.rs")
+    assert std.slice.eq(Query.parse("foo bar", true).grep_text(), "foo bar")
+    assert std.slice.eq(Query.parse("*.ts Disposable", true).grep_text(), "Disposable")
+    assert std.slice.eq(Query.parse("x?", true).grep_text(), "x?")
+}

@@ -1,0 +1,473 @@
+namespace bfff
+
+// Plain-text content search: port of crates/fff-core/src/grep (grep.rs, prefilter.rs,
+// sink.rs), the line engine of crates/fff-grep and simd_string_utils/memmem.rs, for
+// `GrepMode::PlainText` with smart case. Regex and fuzzy grep modes, multi-line (`\n`)
+// patterns, context lines, definition classification and the bigram content index are
+// not ported.
+
+pub const MAX_LINE_DISPLAY_LEN: u64 = 512
+
+@derive(Copy)
+pub struct GrepOptions {
+    pub page_limit: u64 = 50
+    pub max_matches_per_file: u64 = 200
+    pub max_file_size: u64 = 10485760
+    pub threads: u64 = 1
+}
+
+@derive(Copy)
+pub struct GrepMatch {
+    pub file: u32
+    /// Position of the file in the scan order (keeps parallel results in fff's order).
+    pub order: u32
+    pub line: u64
+    pub col: u64
+    pub byte_offset: u64
+    /// The line's display text: `text_len` bytes at `text_at` in the owning `GrepLines.text`.
+    pub text_at: u32
+    pub text_len: u32
+    /// Start columns of every occurrence on the line: `span_count` entries at `span_at` in
+    /// `GrepLines.spans` (each ends `pattern length` later, clipped to the line).
+    pub span_at: u32
+    pub span_count: u32
+    /// Which worker's `GrepLines` the offsets above point into, until results are merged.
+    pub owner: u32
+}
+
+/// Matches plus the line text and highlight columns they refer to (fff keeps a `String`
+/// and a small vector per match; here they share two arenas).
+pub struct GrepLines {
+    pub matches: Vec<GrepMatch>
+    pub text: Vec<u8>
+    pub spans: Vec<u32>
+}
+
+pub fn GrepLines.new() -> GrepLines {
+    GrepLines { matches: [], text: [], spans: [] }
+}
+
+pub fn GrepLines.line(g: GrepLines, m: GrepMatch) -> [u8] {
+    g.text[m.text_at.to_u64()..m.text_at.to_u64() + m.text_len.to_u64()]
+}
+
+pub fn GrepLines.span_start(g: GrepLines, m: GrepMatch, k: u64) -> u64 {
+    g.spans[m.span_at.to_u64() + k].to_u64()
+}
+
+/// Appends match `m` of `from`, copying its text and spans over.
+priv fn GrepLines.adopt(mut g: GrepLines, from: GrepLines, m: GrepMatch) {
+    let moved = m
+    moved.text_at = g.text.len().to_u32()
+    moved.span_at = g.spans.len().to_u32()
+    moved.owner = 0
+    g.text.push_bytes(from.line(m))
+    for k in 0..m.span_count.to_u64() {
+        g.spans.push(from.spans[m.span_at.to_u64() + k])
+    }
+    g.matches.push(moved)
+}
+
+pub struct GrepResult {
+    pub lines: GrepLines
+    pub pattern_len: u64
+    pub files_with_matches: u64
+    pub searched: u64
+    pub filtered: u64
+    pub unsupported: str
+}
+
+/// fff's persistent content cache (`FileItem::get_cached_content`, `ContentCacheBudget`):
+/// files of at least 4 KiB stay memory-mapped between searches, up to a per-repository
+/// budget; everything else is read on each search.
+pub linear struct ContentCache {
+    priv maps: Vec<std.ReadMap>
+    priv slot: Vec<u32>
+    priv bytes: u64
+    priv max_files: u64
+    priv max_bytes: u64
+}
+
+pub const MMAP_THRESHOLD: u64 = 4096
+
+pub fn ContentCache.new(file_count: u64) -> ContentCache {
+    let max_files: u64 = if file_count > 50000 { 5000 } else if file_count > 10000 { 10000 } else { 30000 }
+    let max_bytes: u64 = if file_count > 50000 { 134217728 } else if file_count > 10000 { 268435456 } else { 536870912 }
+    ContentCache { maps: Vec.new_linear(), slot: Vec.filled(file_count, 0), bytes: 0, max_files, max_bytes }
+}
+
+/// Maps `file` if it qualifies and the budget allows; a no-op when it is already cached.
+priv fn ContentCache.install(mut c: ContentCache, ix: Index, file: u32, max_file_size: u64) needs { std.sys.Fs } {
+    let fi = file.to_u64()
+    let size = ix.size[fi]
+    if c.slot[fi] != 0 || size < MMAP_THRESHOLD || size > max_file_size { return }
+    if c.maps.len() >= c.max_files || c.bytes + size > c.max_bytes { return }
+    let s = ix.start[fi].to_u64()
+    let mapped = try std.sys.Fs.mmap_ro_os(ix.root_os.join(ix.arena[s..s + ix.len[fi].to_u64()]))
+    match move mapped {
+        .Ok(m) => {
+            c.maps.push_linear(move m)
+            c.slot[fi] = c.maps.len().to_u32()
+            c.bytes += size
+        },
+        .Err(_) => {},
+    }
+}
+
+pub fn ContentCache.cached_files(c: ContentCache) -> u64 { c.maps.len() }
+
+pub fn ContentCache.close(move c: ContentCache) {
+    let ContentCache { maps, .. } = move c
+    std.Vec.drain_with(move maps) { move m =>
+        let r = try std.ReadMap.close(move m)
+        let _ = r.is_ok()
+    }
+}
+
+/// Byte frequency ranks fff uses to pick the two rarest needle bytes (from the memchr crate).
+const BYTE_FREQUENCIES: [u8; 256] = [
+    55, 52, 51, 50, 49, 48, 47, 46, 45, 103, 242, 66, 67, 229, 44, 43,
+    42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 56, 32, 31, 30, 29, 28,
+    255, 148, 164, 149, 136, 160, 155, 173, 221, 222, 134, 122, 232, 202, 215, 224,
+    208, 220, 204, 187, 183, 179, 177, 168, 178, 200, 226, 195, 154, 184, 174, 126,
+    120, 191, 157, 194, 170, 189, 162, 161, 150, 193, 142, 137, 171, 176, 185, 167,
+    186, 112, 175, 192, 188, 156, 140, 143, 123, 133, 128, 147, 138, 146, 114, 223,
+    151, 249, 216, 238, 236, 253, 227, 218, 230, 247, 135, 180, 241, 233, 246, 244,
+    231, 139, 245, 243, 251, 235, 201, 196, 240, 214, 152, 182, 205, 181, 127, 27,
+    212, 211, 210, 213, 228, 197, 169, 159, 131, 172, 105, 80, 98, 96, 97, 81,
+    207, 145, 116, 115, 144, 130, 153, 121, 107, 132, 109, 110, 124, 111, 82, 108,
+    118, 141, 113, 129, 119, 125, 165, 117, 92, 106, 83, 72, 99, 93, 65, 79,
+    166, 237, 163, 199, 190, 225, 209, 203, 198, 217, 219, 206, 234, 248, 158, 239,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+@inline(always)
+priv fn swap_case(b: u8) -> u8 { b ^ 0x20 }
+
+priv fn rank(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' {
+        std.num.max(BYTE_FREQUENCIES[b.to_u64()], BYTE_FREQUENCIES[swap_case(b).to_u64()])
+    } else {
+        BYTE_FREQUENCIES[b.to_u64()]
+    }
+}
+
+/// A literal needle and how to scan for it. `fold` needles are ASCII-lowercased and match
+/// either case; the scan probes the two rarest needle bytes at once (`select_rare_pair`).
+pub struct Finder {
+    priv needle: Vec<u8>
+    priv fold: bool
+    priv i1: u64
+    priv i2: u64
+}
+
+pub fn Finder.new(pattern: [u8], fold: bool) -> Finder {
+    let needle: Vec<u8> = Vec.with_capacity(pattern.len())
+    for i in 0..pattern.len() {
+        needle.push(if fold { lower(pattern[i]) } else { pattern[i] })
+    }
+    let b1r: u8 = 255
+    let b1i: u64 = 0
+    let b2r: u8 = 255
+    let b2i: u64 = 1
+    if needle.len() >= 2 {
+        for i in 0..needle.len() {
+            let r = rank(needle[i])
+            if r < b1r {
+                b2r = b1r
+                b2i = b1i
+                b1r = r
+                b1i = i
+            } else if r < b2r && i != b1i {
+                b2r = r
+                b2i = i
+            }
+        }
+    }
+    Finder { needle, fold, i1: std.num.min(b1i, b2i), i2: std.num.max(b1i, b2i) }
+}
+
+pub fn Finder.len(f: Finder) -> u64 { f.needle.len() }
+
+@inline(always)
+priv fn eq_at(f: Finder, hay: [u8], at: u64) -> bool {
+    let n = f.needle.len()
+    if f.fold {
+        for i in 0..n {
+            if lower(hay[at + i]) != f.needle[i] { return false }
+        }
+    } else {
+        for i in 0..n {
+            if hay[at + i] != f.needle[i] { return false }
+        }
+    }
+    true
+}
+
+/// First match start in `hay[from..to]`, or `to`.
+pub fn Finder.find(f: Finder, hay: [u8], from: u64, to: u64) -> u64 {
+    let n = f.needle.len()
+    if n == 0 { return from }
+    if to - from < n { return to }
+    if n == 1 {
+        let b = f.needle[0]
+        if f.fold && b >= 'a' && b <= 'z' { return std.bytes.find_byte2(hay, from, to, b, swap_case(b)) }
+        return std.bytes.find_byte(hay, from, to, b)
+    }
+    let last_start = to - n
+    let b1 = f.needle[f.i1]
+    let b2 = f.needle[f.i2]
+    let b1a = if f.fold && b1 >= 'a' && b1 <= 'z' { swap_case(b1) } else { b1 }
+    let b2a = if f.fold && b2 >= 'a' && b2 <= 'z' { swap_case(b2) } else { b2 }
+    let v1 = std.simd.u8x64.splat(b1)
+    let v2 = std.simd.u8x64.splat(b2)
+    let off = from
+    if f.fold {
+        let v1a = std.simd.u8x64.splat(b1a)
+        let v2a = std.simd.u8x64.splat(b2a)
+        while off + f.i2 + 64 <= to {
+            let c1 = std.simd.u8x64.load_slice(hay, off + f.i1)
+            let c2 = std.simd.u8x64.load_slice(hay, off + f.i2)
+            let m = (((c1 == v1) | (c1 == v1a)) & ((c2 == v2) | (c2 == v2a))).bitmask()
+            while m != 0 {
+                let cand = off + m.trailing_zeros()
+                if cand > last_start { break }
+                if eq_at(f, hay, cand) { return cand }
+                m = m & (m - 1)
+            }
+            off += 64
+        }
+    } else {
+        while off + f.i2 + 64 <= to {
+            let c1 = std.simd.u8x64.load_slice(hay, off + f.i1)
+            let c2 = std.simd.u8x64.load_slice(hay, off + f.i2)
+            let m = ((c1 == v1) & (c2 == v2)).bitmask()
+            while m != 0 {
+                let cand = off + m.trailing_zeros()
+                if cand > last_start { break }
+                if eq_at(f, hay, cand) { return cand }
+                m = m & (m - 1)
+            }
+            off += 64
+        }
+    }
+    while off <= last_start {
+        if eq_at(f, hay, off) { return off }
+        off += 1
+    }
+    to
+}
+
+/// fff-grep's line loop plus `PlainTextSink`: one `GrepMatch` per matching line, with the
+/// line's display text and the column of every occurrence on it.
+priv fn search_buffer(f: Finder, buf: [u8], len: u64, max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) -> u64 {
+    let pos: u64 = 0
+    let counted: u64 = 0
+    let line_no: u64 = 1
+    let found: u64 = 0
+    while pos < len {
+        let p = f.find(buf, pos, len)
+        if p >= len { break }
+        let ls = p
+        while ls > pos && buf[ls - 1] != '\n' { ls -= 1 }
+        let nl = std.bytes.find_byte(buf, p, len, '\n')
+        let line_end = if nl < len { nl + 1 } else { len }
+        if ls > counted {
+            line_no += std.bytes.count_byte(buf[counted..ls], '\n')
+            counted = ls
+        }
+        // display bytes: terminators stripped, then cut to 512 bytes on a char boundary
+        let dend = line_end
+        while dend > ls && (buf[dend - 1] == '\n' || buf[dend - 1] == '\r') { dend -= 1 }
+        if dend - ls > MAX_LINE_DISPLAY_LEN {
+            let cut = ls + MAX_LINE_DISPLAY_LEN
+            while cut > ls && (buf[cut] & 0xC0) == 0x80 { cut -= 1 }
+            dend = cut
+        }
+        // every (possibly overlapping) occurrence inside the display bytes
+        let span_at = out.spans.len()
+        let from = ls
+        while from < dend {
+            let hit = f.find(buf, from, dend)
+            if hit >= dend { break }
+            out.spans.push((hit - ls).to_u32())
+            from = hit + 1
+        }
+        let span_count = out.spans.len() - span_at
+        let col: u64 = if span_count > 0 { out.spans[span_at].to_u64() } else { 0 }
+        let text_at = out.text.len()
+        out.text.push_bytes(buf[ls..dend])
+        out.matches.push(GrepMatch {
+            file,
+            order,
+            line: line_no,
+            col,
+            byte_offset: ls,
+            text_at: text_at.to_u32(),
+            text_len: (dend - ls).to_u32(),
+            span_at: span_at.to_u32(),
+            span_count: span_count.to_u32(),
+            owner,
+        })
+        found += 1
+        if max_matches != 0 && found >= max_matches { break }
+        pos = line_end
+    }
+    found
+}
+
+priv fn has_newline_escape(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < t.len() {
+        if t[i] == '\\' && t[i + 1] == 'n' {
+            let k: u64 = 1
+            while k <= i && t[i - k] == '\\' { k += 1 }
+            if k % 2 == 1 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Constraint>, o: GrepOptions, mut buf: std.bytes.Bytes) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = ix.count()
+    let res = GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: total, unsupported: "" }
+    if text.len() == 0 { return res }
+    if has_newline_escape(text) {
+        res.unsupported = "multi-line patterns are not ported"
+        return res
+    }
+    let upper = false
+    for i in 0..text.len() {
+        if text[i] >= 'A' && text[i] <= 'Z' { upper = true }
+    }
+    let finder = Finder.new(text, !upper)
+    // prefilter: text files within the size limit that pass the constraints, most recently
+    // modified first (frecency is not ported, so mtime is the whole ranking)
+    let files: Vec<u32> = []
+    for k in 0..total {
+        let fi = ix.by_mtime[k].to_u64()
+        if ix.binary[fi] || ix.size[fi] == 0 || ix.size[fi] > o.max_file_size { continue }
+        if cs.len() > 0 {
+            let s = ix.start[fi].to_u64()
+            if !constraints_match(cs, ix.arena[s..s + ix.len[fi].to_u64()], ix.fname[fi].to_u64()) { continue }
+        }
+        files.push(fi.to_u32())
+    }
+    res.filtered = files.len()
+    let workers = std.num.min(o.threads, std.tasks.Tasks.width())
+    if workers <= 1 {
+        let filled_at = std.u64.MAX
+        for k in 0..files.len() {
+            let before = res.lines.matches.len()
+            cache.install(ix, files[k], o.max_file_size)
+            search_file(ix, cache, finder, files[k], k.to_u32(), 0, o.max_matches_per_file, mut buf, mut res.lines)
+            if res.lines.matches.len() > before { res.files_with_matches += 1 }
+            if res.lines.matches.len() >= o.page_limit {
+                filled_at = k
+                break
+            }
+        }
+        res.searched = if filled_at == std.u64.MAX { files.len() } else { filled_at + 1 }
+        return res
+    }
+    // fff's `perform_grep`: growing batches searched in parallel, merged in scan order,
+    // stopping after the file that fills the page
+    let base_chunk = workers * 4
+    let strong = total > 0 && files.len() * 2 < total
+    let max_chunk = if strong { base_chunk * 8 } else { std.num.max(base_chunk * 256, 8192) }
+    let chunk_size = base_chunk
+    let start: u64 = 0
+    let filled_at = std.u64.MAX
+    let todo: [u32] = files
+    while start < files.len() && filled_at == std.u64.MAX {
+        let end = std.num.min(start + chunk_size, files.len())
+        let next = std.sync.Atomic.new(start)
+        let parts: Vec<GrepLines> = std.tasks.run_workers(workers) { w =>
+            let local = std.bytes.Bytes.with_capacity(1 << 16)
+            let out = GrepLines.new()
+            while true {
+                let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                if k >= end { break }
+                search_file(ix, cache, finder, todo[k], k.to_u32(), w.to_u32(), o.max_matches_per_file, mut local, mut out)
+            }
+            out
+        }
+        // the files this batch touched join the content cache for later searches
+        for k in start..end { cache.install(ix, files[k], o.max_file_size) }
+        let batch: Vec<GrepMatch> = []
+        for i in 0..parts.len() { batch.append_copy(parts[i].matches) }
+        batch.sort_unstable_by { a, b => if a.order != b.order { a.order.cmp(b.order) } else { a.line.cmp(b.line) } }
+        let j: u64 = 0
+        while j < batch.len() {
+            let order = batch[j].order
+            while j < batch.len() && batch[j].order == order {
+                res.lines.adopt(parts[batch[j].owner.to_u64()], batch[j])
+                j += 1
+            }
+            res.files_with_matches += 1
+            if res.lines.matches.len() >= o.page_limit {
+                filled_at = order.to_u64()
+                break
+            }
+        }
+        chunk_size = if strong && batch.len() > 0 { base_chunk } else { std.num.min(chunk_size * 2, max_chunk) }
+        start = end
+    }
+    res.searched = if filled_at == std.u64.MAX { files.len() } else { filled_at + 1 }
+    res
+}
+
+/// Searches one file and appends its matching lines (whole-file probe first, like fff).
+/// Cached files are searched in their mapping; others cost one `open`, one `pread` of the
+/// indexed size and one `close`.
+priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, order: u32, owner: u32, max_matches: u64, mut buf: std.bytes.Bytes, mut out: GrepLines) needs { std.sys.Fs } {
+    let fi = file.to_u64()
+    let slot = cache.slot[fi].to_u64()
+    if slot != 0 {
+        let data = cache.maps[slot - 1].view_of()
+        let len = data.len()
+        if finder.find(data, 0, len) >= len { return }
+        let _ = search_buffer(finder, data, len, max_matches, file, order, owner, mut out)
+        return
+    }
+    let s = ix.start[fi].to_u64()
+    let path = ix.root_os.join(ix.arena[s..s + ix.len[fi].to_u64()])
+    let opened = try std.sys.Fs.open_os(path, std.sys.OpenHow.Read)
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(_) => return,
+    }
+    buf.clear()
+    let got = try std.sys.Fs.read_at(fd, 0, ix.size[fi], mut buf)
+    std.sys.Fs.close_quiet(move fd)
+    if got.is_err() { return }
+    let len = buf.len()
+    if finder.find(buf, 0, len) >= len { return }
+    let _ = search_buffer(finder, buf, len, max_matches, file, order, owner, mut out)
+}
+
+pub fn grep(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut buf: std.bytes.Bytes) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let bad = first_unsupported(q.constraints)
+    if bad.len() > 0 {
+        return GrepResult { lines: GrepLines.new(), pattern_len: 0, files_with_matches: 0, searched: 0, filtered: 0, unsupported: bad }
+    }
+    let text = q.grep_text()
+    let res = grep_literal(ix, mut cache, text, q.constraints, o, mut buf)
+    // a constrained search that scanned everything and found nothing retries the raw query
+    // as one literal (fff: tokens like `!=` may have been swallowed as constraints)
+    if res.unsupported.len() > 0 || res.lines.matches.len() > 0 || q.constraints.len() == 0 { return res }
+    let raw: [u8] = q.raw
+    let a: u64 = 0
+    let b = raw.len()
+    while a < b && is_space(raw[a]) { a += 1 }
+    while b > a && is_space(raw[b - 1]) { b -= 1 }
+    if a == b { return res }
+    let lit = strip_leading_backslash(raw[a..b])
+    let none: Vec<Constraint> = []
+    let fallback = grep_literal(ix, mut cache, lit, none, o, mut buf)
+    if fallback.lines.matches.len() == 0 { res } else { fallback }
+}

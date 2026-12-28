@@ -1,0 +1,1078 @@
+namespace bfff
+
+// Port of neo_frizbee 0.13.3 (the fuzzy matcher fff builds on): typo-tolerant
+// prefilter + Smith-Waterman with affine gaps. frizbee's scores depend on the
+// SIMD lane count of the backend it picks at runtime, so this port fixes the
+// lane structure of its AVX-512 backends: 64 u8 lanes when the score fits in a
+// byte, otherwise 32 u16 lanes. ASCII needles only.
+
+pub const LANES8: u64 = 64
+pub const LANES16: u64 = 32
+pub const MAX_HAYSTACK_LEN: u64 = 1024
+/// Every haystack buffer must stay readable for this many bytes past any haystack end.
+pub const ARENA_PAD: u64 = 64
+
+@derive(Copy)
+pub struct Scoring {
+    pub match_score: u16 = 12
+    pub mismatch_penalty: u16 = 6
+    pub gap_open_penalty: u16 = 5
+    pub gap_extend_penalty: u16 = 1
+    pub prefix_bonus: u16 = 12
+    pub capitalization_bonus: u16 = 4
+    pub matching_case_bonus: u16 = 4
+    pub exact_match_bonus: u16 = 8
+    pub delimiter_bonus: u16 = 4
+}
+
+@derive(Copy)
+pub struct Match {
+    pub index: u32
+    pub score: u16
+    pub end_col: u16
+    pub exact: bool
+}
+
+@derive(Copy)
+priv struct Window {
+    ok: bool
+    start: u64
+    end: u64
+}
+
+pub struct Matcher {
+    priv needle: Vec<u8>
+    priv flip: Vec<u8>
+    priv key: Vec<u8>
+    priv bit: Vec<u8>
+    priv case_sensitive: bool
+    priv scoring: Scoring
+    priv max_typos: u64
+    priv min_haystack_len: u64
+    priv use_u8: bool
+    priv prev_scores8: Vec<u8>
+    priv prev_masks8: Vec<u8>
+    priv prev_scores16: Vec<u16>
+    priv prev_masks16: Vec<u16>
+    priv occ_tab: Vec<u64>
+    priv path_idx: Vec<u64>
+    priv path_mask: Vec<u64>
+    priv end_col: u64
+    priv force_scalar: bool
+    priv u16_simd: bool
+    priv prev_w: Vec<i16>
+    priv prev_lo: Vec<u8>
+    priv prev_mm: Vec<u8>
+}
+
+priv fn div_ceil2(x: u16) -> u16 { (x + 1) / 2 }
+
+priv fn max_per_char_bonus(s: Scoring) -> u16 {
+    let bonus = std.num.max(s.delimiter_bonus, s.capitalization_bonus)
+    let amortized = std.num.max(div_ceil2(bonus), ssub(bonus, s.gap_open_penalty))
+    std.u16.saturating_add(amortized, s.matching_case_bonus)
+}
+
+priv fn max_one_time_bonus(s: Scoring) -> u16 {
+    let bonus = std.num.max(s.delimiter_bonus, s.capitalization_bonus)
+    let amortized = std.num.max(div_ceil2(bonus), ssub(bonus, s.gap_open_penalty))
+    bonus - amortized
+}
+
+pub fn score_fits_in_u8(needle_len: u64, s: Scoring) -> bool {
+    let max_constant: u64 = s.match_score.to_u64() + s.mismatch_penalty.to_u64()
+    max_constant = std.num.max(max_constant, s.gap_open_penalty.to_u64())
+    max_constant = std.num.max(max_constant, s.gap_extend_penalty.to_u64())
+    max_constant = std.num.max(max_constant, s.matching_case_bonus.to_u64())
+    max_constant = std.num.max(max_constant, s.capitalization_bonus.to_u64())
+    max_constant = std.num.max(max_constant, s.delimiter_bonus.to_u64())
+    max_constant = std.num.max(max_constant, s.prefix_bonus.to_u64())
+    if max_constant > 255 { return false }
+    let max_gap_penalty: u64 = 64 * s.gap_extend_penalty.to_u64() + s.gap_open_penalty.to_u64()
+    if max_gap_penalty > 255 { return false }
+    let max_per_char: u64 = s.match_score.to_u64() + max_per_char_bonus(s).to_u64()
+    let max_matrix_score: u64 = max_per_char * needle_len + max_one_time_bonus(s).to_u64() + s.prefix_bonus.to_u64()
+    max_matrix_score + s.mismatch_penalty.to_u64() <= 255
+}
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn has_uppercase(needle: [u8]) -> bool {
+    for i in 0..needle.len() {
+        if is_upper(needle[i]) { return true }
+    }
+    false
+}
+
+/// `needle` must be non-empty ASCII. `max_typos` follows frizbee's `Some(n)`.
+pub fn Matcher.new(needle: [u8], max_typos: u64, scoring: Scoring) -> Matcher {
+    let case_sensitive = has_uppercase(needle)
+    let n = needle.len()
+    let nv: Vec<u8> = Vec.with_capacity(n)
+    let fv: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = needle[i]
+        nv.push(c)
+        if case_sensitive {
+            fv.push(c)
+        } else if is_lower(c) {
+            fv.push(c - 32)
+        } else if is_upper(c) {
+            fv.push(c + 32)
+        } else {
+            fv.push(c)
+        }
+    }
+    let kv: Vec<u8> = Vec.with_capacity(n)
+    let bv: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let bit: u8 = if nv[i] != fv[i] { 32 } else { 0 }
+        kv.push(nv[i] | bit)
+        bv.push(bit)
+    }
+    let use_u8 = score_fits_in_u8(n, scoring)
+    let paths = max_typos + 1
+    Matcher {
+        needle: nv,
+        flip: fv,
+        key: kv,
+        bit: bv,
+        case_sensitive,
+        scoring,
+        max_typos,
+        min_haystack_len: std.u64.saturating_sub(n, max_typos),
+        use_u8,
+        prev_scores8: Vec.filled((n + 1) * LANES8, 0),
+        prev_masks8: Vec.filled((n + 1) * LANES8, 0),
+        prev_scores16: Vec.filled((n + 1) * LANES8, 0),
+        prev_masks16: Vec.filled((n + 1) * LANES8, 0),
+        occ_tab: Vec.filled(128, 0),
+        path_idx: Vec.filled(paths, 0),
+        path_mask: Vec.filled(paths, 0),
+        end_col: 0,
+        force_scalar: false,
+        u16_simd: u16_constants_fit(scoring) && n <= MAX_PLANE_NEEDLE,
+        prev_w: Vec.filled((n + 1) * LANES16, 0),
+        prev_lo: Vec.filled((n + 1) * LANES16, 0),
+        prev_mm: Vec.filled((n + 1) * LANES16, 0),
+    }
+}
+
+/// Use the scalar lane model for the u8 backend too (cross-checks the SIMD kernel).
+pub fn Matcher.set_force_scalar(mut m: Matcher, on: bool) { m.force_scalar = on }
+
+pub fn Matcher.min_haystack_len(m: Matcher) -> u64 { m.min_haystack_len }
+
+// ---------------------------------------------------------------------------
+// Prefilter (frizbee prefilter/algo/ascii_typos.rs with the 64-lane backend)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn first_n(n: u64) -> u64 {
+    if n >= 64 { std.u64.MAX } else { (1 << n) - 1 }
+}
+
+@inline(always)
+priv fn clear_through_lowest(mask: u64, hit: u64) -> u64 {
+    mask & ~(hit ^ std.u64.wrapping_sub(hit, 1))
+}
+
+@inline(always)
+priv fn occ(chunk: simd<u8, 64>, key: u8, bit: u8) -> u64 {
+    // one compare finds both cases of a letter: `bit` is 0x20 for a letter matched in either
+    // case and 0 otherwise, and `key` already has it set
+    ((chunk | std.simd.u8x64.splat(bit)) == std.simd.u8x64.splat(key)).bitmask()
+}
+
+priv fn find_end_pos_with_typos(m: Matcher, hay: [u8], base: u64, len: u64, max_typos: u64) -> u64 {
+    let n = m.needle.len()
+    let first = n - 1 - max_typos
+    let start: u64 = (len - 1) / 64 * 64
+    while true {
+        let chunk = std.simd.u8x64.load_slice(hay, base + start)
+        let mask: u64 = 0
+        for i in first..n {
+            mask = mask | occ(chunk, m.key[i], m.bit[i])
+        }
+        mask = mask & first_n(len - start)
+        if mask != 0 {
+            return start + 64 - mask.leading_zeros()
+        }
+        if start == 0 { break }
+        start -= 64
+    }
+    len
+}
+
+priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
+    let n = m.needle.len()
+    if n <= 2 { return Window { ok: true, start: 0, end: len } }
+    if len == 0 { return Window { ok: false, start: 0, end: 0 } }
+    let i1: u64 = 0
+    let i2: u64 = 1
+    let i3: u64 = 2
+    let msp: u64 = std.u64.MAX
+    let found = false
+    let start: u64 = 0
+    while start < len && !found {
+        let chunk = std.simd.u8x64.load_slice(hay, base + start)
+        let cm = first_n(len - start)
+        let m1 = occ(chunk, m.key[i1], m.bit[i1])
+        let m2 = occ(chunk, m.key[i2], m.bit[i2])
+        let m3 = occ(chunk, m.key[i3], m.bit[i3])
+        let c1 = cm
+        let c2 = cm
+        let c3 = cm
+        while true {
+            let advanced = false
+            let cand2 = i1 + 1
+            if cand2 > i2 {
+                if cand2 == n {
+                    found = true
+                    break
+                }
+                i2 = cand2
+                c2 = c1
+                m2 = occ(chunk, m.key[i2], m.bit[i2])
+            } else if cand2 == i2 && c1 > c2 {
+                c2 = c1
+            }
+            let cand3 = i2 + 1
+            if cand3 > i3 {
+                if cand3 == n {
+                    found = true
+                    break
+                }
+                i3 = cand3
+                c3 = c2
+                m3 = occ(chunk, m.key[i3], m.bit[i3])
+            } else if cand3 == i3 && c2 > c3 {
+                c3 = c2
+            }
+            let h1 = m1 & c1
+            if h1 != 0 {
+                msp = std.num.min(msp, start + h1.trailing_zeros())
+                i1 += 1
+                c1 = clear_through_lowest(c1, h1)
+                m1 = occ(chunk, m.key[i1], m.bit[i1])
+                advanced = true
+            }
+            let h2 = m2 & c2
+            if h2 != 0 {
+                msp = std.num.min(msp, start + h2.trailing_zeros())
+                i2 += 1
+                if i2 >= n {
+                    found = true
+                    break
+                }
+                c2 = clear_through_lowest(c2, h2)
+                m2 = occ(chunk, m.key[i2], m.bit[i2])
+                advanced = true
+            }
+            let h3 = m3 & c3
+            if h3 != 0 {
+                msp = std.num.min(msp, start + h3.trailing_zeros())
+                i3 += 1
+                if i3 >= n {
+                    found = true
+                    break
+                }
+                c3 = clear_through_lowest(c3, h3)
+                m3 = occ(chunk, m.key[i3], m.bit[i3])
+                advanced = true
+            }
+            if !advanced { break }
+        }
+        start += 64
+    }
+    if found {
+        return Window { ok: true, start: msp, end: find_end_pos_with_typos(m, hay, base, len, 2) }
+    }
+    Window { ok: false, start: if msp == std.u64.MAX { 0 } else { msp }, end: len }
+}
+
+priv fn prefilter_many_typos_wide(mut m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
+    let n = m.needle.len()
+    let max_typos = m.max_typos
+    if n <= max_typos { return Window { ok: true, start: 0, end: len } }
+    if len == 0 { return Window { ok: false, start: 0, end: 0 } }
+    let pc = max_typos + 1
+    for p in 0..pc {
+        m.path_idx[p] = 0
+        m.path_mask[p] = 0
+    }
+    let msp: u64 = std.u64.MAX
+    let found = false
+    let start: u64 = 0
+    while start < len && !found {
+        let chunk = std.simd.u8x64.load_slice(hay, base + start)
+        let cm = first_n(len - start)
+        for p in 0..pc {
+            let idx = m.path_idx[p]
+            m.path_mask[p] = occ(chunk, m.key[idx], m.bit[idx])
+        }
+        while true {
+            for p in 1..pc {
+                let cand = m.path_idx[p - 1] + 1
+                if cand > m.path_idx[p] {
+                    if cand == n {
+                        found = true
+                        break
+                    }
+                    m.path_idx[p] = cand
+                    m.path_mask[p] = occ(chunk, m.key[cand], m.bit[cand])
+                }
+            }
+            if found { break }
+            let match_mask: u64 = 0
+            for p in 0..pc {
+                match_mask = match_mask | m.path_mask[p]
+            }
+            let matches = match_mask & cm
+            if matches == 0 { break }
+            let hit_pos = matches.trailing_zeros()
+            let hit = matches & first_n(hit_pos + 1)
+            msp = std.num.min(msp, start + hit_pos)
+            for p in 0..pc {
+                if (m.path_mask[p] & hit) == 0 { continue }
+                let idx = m.path_idx[p] + 1
+                m.path_idx[p] = idx
+                if idx == n {
+                    found = true
+                    break
+                }
+                m.path_mask[p] = occ(chunk, m.key[idx], m.bit[idx])
+            }
+            if found { break }
+            cm = clear_through_lowest(cm, hit)
+        }
+        start += 64
+    }
+    if found {
+        return Window { ok: true, start: msp, end: find_end_pos_with_typos(m, hay, base, len, max_typos) }
+    }
+    Window { ok: false, start: if msp == std.u64.MAX { 0 } else { msp }, end: len }
+}
+
+/// `occ` for needle byte `idx`, computed at most once per chunk per distinct byte.
+@inline(always)
+priv fn occ_once(mut m: Matcher, chunk: simd<u8, 64>, idx: u64, mut have_lo: u64, mut have_hi: u64) -> u64 {
+    let key = m.key[idx]
+    let slot = (key & 127).to_u64()
+    let flag: u64 = 1 << (slot & 63)
+    if slot < 64 {
+        if (have_lo & flag) == 0 {
+            m.occ_tab[slot] = occ(chunk, key, m.bit[idx])
+            have_lo = have_lo | flag
+        }
+    } else if (have_hi & flag) == 0 {
+        m.occ_tab[slot] = occ(chunk, key, m.bit[idx])
+        have_hi = have_hi | flag
+    }
+    m.occ_tab[slot]
+}
+
+/// Up to this many paths (typos + 1) live in registers instead of the matcher's buffers.
+priv const STACK_PATHS: u64 = 8
+
+priv fn prefilter_many_typos(mut m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
+    let n = m.needle.len()
+    let max_typos = m.max_typos
+    if n <= max_typos { return Window { ok: true, start: 0, end: len } }
+    if len == 0 { return Window { ok: false, start: 0, end: 0 } }
+    let pc = max_typos + 1
+    if pc > STACK_PATHS { return prefilter_many_typos_wide(mut m, hay, base, len) }
+    // Paths keep asking for the same few needle bytes, so each chunk's occurrence masks are
+    // computed once per distinct byte: `occ_tab` is indexed by the byte and `have` says which
+    // entries belong to the current chunk.
+    let pidx: [u64; 8] = [0; 8]
+    let pmask: [u64; 8] = [0; 8]
+    let msp: u64 = std.u64.MAX
+    let found = false
+    let start: u64 = 0
+    while start < len && !found {
+        let chunk = std.simd.u8x64.load_slice(hay, base + start)
+        let cm = first_n(len - start)
+        let have_lo: u64 = 0
+        let have_hi: u64 = 0
+        for p in 0..pc {
+            pmask[p] = occ_once(mut m, chunk, pidx[p], mut have_lo, mut have_hi)
+        }
+        while true {
+            // the union of the paths' masks is gathered while they are touched one by one:
+            // a separate pass over `pmask` reads it back wider than it was written
+            let match_mask: u64 = pmask[0]
+            for p in 1..pc {
+                let cand = pidx[p - 1] + 1
+                let mask = pmask[p]
+                if cand > pidx[p] {
+                    if cand == n {
+                        found = true
+                        break
+                    }
+                    pidx[p] = cand
+                    mask = occ_once(mut m, chunk, cand, mut have_lo, mut have_hi)
+                    pmask[p] = mask
+                }
+                match_mask = match_mask | mask
+            }
+            if found { break }
+            let matches = match_mask & cm
+            if matches == 0 { break }
+            let hit_pos = matches.trailing_zeros()
+            let hit = matches & first_n(hit_pos + 1)
+            msp = std.num.min(msp, start + hit_pos)
+            for p in 0..pc {
+                if (pmask[p] & hit) == 0 { continue }
+                let idx = pidx[p] + 1
+                pidx[p] = idx
+                if idx == n {
+                    found = true
+                    break
+                }
+                pmask[p] = occ_once(mut m, chunk, idx, mut have_lo, mut have_hi)
+            }
+            if found { break }
+            cm = clear_through_lowest(cm, hit)
+        }
+        start += 64
+    }
+    if found {
+        return Window { ok: true, start: msp, end: find_end_pos_with_typos(m, hay, base, len, max_typos) }
+    }
+    Window { ok: false, start: if msp == std.u64.MAX { 0 } else { msp }, end: len }
+}
+
+// ---------------------------------------------------------------------------
+// Smith-Waterman, scalar reference (any lane count; used for the u16 backend)
+// ---------------------------------------------------------------------------
+
+pub struct SwScratch {
+    priv row: Vec<u16>
+    priv above: Vec<u16>
+    priv bonus: Vec<u16>
+    priv mm: Vec<u16>
+    priv upgap: Vec<u16>
+    priv exact: Vec<u16>
+}
+
+pub fn SwScratch.new() -> SwScratch {
+    SwScratch {
+        row: Vec.filled(64, 0),
+        above: Vec.filled(64, 0),
+        bonus: Vec.filled(64, 0),
+        mm: Vec.filled(64, 0),
+        upgap: Vec.filled(64, 0),
+        exact: Vec.filled(64, 0),
+    }
+}
+
+@inline(always)
+priv fn sadd(a: u16, b: u16, cap: u16) -> u16 {
+    let s = a.to_u32() + b.to_u32()
+    if s > cap.to_u32() { cap } else { s.to_u16() }
+}
+
+@inline(always)
+priv fn ssub(a: u16, b: u16) -> u16 {
+    if a > b { a - b } else { 0 }
+}
+
+/// Lane-exact scalar model of frizbee's SIMD kernel. `lanes` is 64 with `cap` 255 (u8
+/// backend) or 32 with `cap` 65535 (u16 backend). `prev_scores`/`prev_masks` hold the
+/// previous chunk column, `(needle_len + 1) * lanes` cells each.
+priv fn sw_scalar(
+    needle: [u8],
+    flip: [u8],
+    s: Scoring,
+    hay: [u8],
+    base: u64,
+    len: u64,
+    include_prefix: bool,
+    lanes: u64,
+    cap: u16,
+    mut prev_scores: Vec<u16>,
+    mut prev_masks: Vec<u16>,
+    mut x: SwScratch,
+    mut end_col: u64,
+) -> u16 {
+    let n = needle.len()
+    let gex = s.gap_extend_penalty
+    let gop = ssub(s.gap_open_penalty, s.gap_extend_penalty)
+    let match_score = sadd(s.match_score, s.mismatch_penalty, 65535)
+    let mismatch = s.mismatch_penalty
+    let chunks = (len + lanes - 1) / lanes
+    let prev_lower = false
+    let prev_delim = false
+    let max_score: u16 = 0
+    end_col = 0
+    for col in 0..chunks {
+        let cbase = col * lanes
+        // per-lane bonuses
+        for i in 0..lanes {
+            let c: u8 = if cbase + i < len { hay[base + cbase + i] } else { 0 }
+            let up = is_upper(c)
+            let lo = is_lower(c)
+            let delim = !(up || lo || is_digit(c) || c > 127)
+            let b: u16 = match_score
+            if prev_delim && !delim { b = sadd(b, s.delimiter_bonus, cap) }
+            if up && prev_lower { b = sadd(b, s.capitalization_bonus, cap) }
+            if include_prefix && col == 0 && i == 0 { b = sadd(b, s.prefix_bonus, cap) }
+            x.bonus[i] = b
+            prev_lower = lo
+            prev_delim = delim
+            x.above[i] = 0
+            x.upgap[i] = 0
+        }
+        let old_above_last: u16 = 0
+        for r in 1..(n + 1) {
+            let nc = needle[r - 1]
+            let fc = flip[r - 1]
+            let roff = r * lanes
+            // adj = prev_scores[roff..], amm = prev_masks[roff..] (zero for the first chunk)
+            let next_old_above_last: u16 = if col == 0 { 0 } else { prev_scores[roff + lanes - 1] }
+            for i in 0..lanes {
+                let c: u8 = if cbase + i < len { hay[base + cbase + i] } else { 0 }
+                let ex = c == nc
+                let mmv = ex || c == fc
+                let diag_src: u16 = if i == 0 { old_above_last } else { x.above[i - 1] }
+                let diag = diag_src
+                if mmv { diag = sadd(diag, x.bonus[i], cap) }
+                diag = ssub(diag, mismatch)
+                if ex { diag = sadd(diag, s.matching_case_bonus, cap) }
+                let upv = ssub(x.above[i], gex)
+                if x.upgap[i] != 0 { upv = ssub(upv, gop) }
+                x.row[i] = std.num.max(diag, upv)
+                x.mm[i] = if mmv { 1 } else { 0 }
+            }
+            let g = gex
+            let sh: u64 = 1
+            while sh < lanes {
+                let i = lanes
+                while i > 0 {
+                    i -= 1
+                    let src: u16 = 0
+                    let smm: u16 = 0
+                    if i >= sh {
+                        src = x.row[i - sh]
+                        smm = x.mm[i - sh]
+                    } else if col > 0 {
+                        src = prev_scores[roff + lanes - sh + i]
+                        smm = prev_masks[roff + lanes - sh + i]
+                    }
+                    let pen = if smm != 0 { sadd(g, gop, cap) } else { g }
+                    let dec = ssub(src, pen)
+                    if dec > x.row[i] { x.row[i] = dec }
+                }
+                g = sadd(g, g, cap)
+                sh = sh * 2
+            }
+            for i in 0..lanes {
+                prev_scores[roff + i] = x.row[i]
+                prev_masks[roff + i] = x.mm[i]
+                x.above[i] = x.row[i]
+                x.upgap[i] = x.mm[i]
+            }
+            old_above_last = next_old_above_last
+        }
+        // last row of this chunk: running max + first lane holding it
+        let cmax: u16 = 0
+        let clane: u64 = 0
+        for i in 0..lanes {
+            if x.row[i] > cmax {
+                cmax = x.row[i]
+                clane = i
+            }
+        }
+        if cmax > max_score {
+            max_score = cmax
+            end_col = cbase + clane
+        }
+    }
+    max_score
+}
+
+// ---------------------------------------------------------------------------
+// Smith-Waterman, 64 u8 lanes (frizbee smith_waterman/algo/ascii.rs, AVX-512 u8 backend)
+// ---------------------------------------------------------------------------
+
+const IOTA64: [u8; 64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+
+@inline(always)
+priv fn hmax64(v: simd<u8, 64>) -> u8 {
+    let a = std.simd.u8x64.max(v, std.simd.u8x64.alignr(v, v, 32))
+    let b = std.simd.u8x64.max(a, std.simd.u8x64.alignr(a, a, 16))
+    let c = std.simd.u8x64.max(b, std.simd.u8x64.alignr(b, b, 8))
+    let d = std.simd.u8x64.max(c, std.simd.u8x64.alignr(c, c, 4))
+    let e = std.simd.u8x64.max(d, std.simd.u8x64.alignr(d, d, 2))
+    let f = std.simd.u8x64.max(e, std.simd.u8x64.alignr(e, e, 1))
+    f.lane(0)
+}
+
+/// Shift lanes up by `64 - k`, filling the low lanes from the tail of `prev`.
+@inline(always)
+priv fn gap_step(row: simd<u8, 64>, adj: simd<u8, 64>, mm: simd<u8, 64>, amm: simd<u8, 64>, gop: simd<u8, 64>, g: simd<u8, 64>, k: u32) -> simd<u8, 64> {
+    let shifted_row = std.simd.u8x64.alignr(adj, row, k)
+    let shifted_mm = std.simd.u8x64.alignr(amm, mm, k)
+    let pen = g.sat_add(gop & shifted_mm)
+    std.simd.u8x64.max(row, shifted_row.sat_sub(pen))
+}
+
+priv fn sw_u8(mut m: Matcher, hay: [u8], base: u64, len: u64, include_prefix: bool) -> u16 {
+    let n = m.needle.len()
+    let s = m.scoring
+    let zero = std.simd.u8x64.splat(0)
+    let ff = std.simd.u8x64.splat(255)
+    let iota = std.simd.u8x64.from_array(IOTA64)
+    let gex = std.simd.u8x64.splat(s.gap_extend_penalty.to_u8())
+    let gex2 = gex.sat_add(gex)
+    let gex4 = gex2.sat_add(gex2)
+    let gex8 = gex4.sat_add(gex4)
+    let gex16 = gex8.sat_add(gex8)
+    let gex32 = gex16.sat_add(gex16)
+    let gop = std.simd.u8x64.splat(ssub(s.gap_open_penalty, s.gap_extend_penalty).to_u8())
+    let match_score = std.simd.u8x64.splat((s.match_score + s.mismatch_penalty).to_u8())
+    let mismatch = std.simd.u8x64.splat(s.mismatch_penalty.to_u8())
+    let case_bonus = std.simd.u8x64.splat(s.matching_case_bonus.to_u8())
+    let cap_bonus = std.simd.u8x64.splat(s.capitalization_bonus.to_u8())
+    let delim_bonus = std.simd.u8x64.splat(s.delimiter_bonus.to_u8())
+    let prefix = if include_prefix { std.simd.u8x64.select(iota == 0, std.simd.u8x64.splat(s.prefix_bonus.to_u8()), zero) } else { zero }
+    let prev_lower_b = zero
+    let prev_delim_b = zero
+    let max_score: u8 = 0
+    let end_col: u64 = 0
+    let chunks = (len + 63) / 64
+    for col in 0..chunks {
+        let cbase = col * 64
+        let rem = len - cbase
+        let raw = std.simd.u8x64.load_slice(hay, base + cbase)
+        let chunk = if rem >= 64 { raw } else { std.simd.u8x64.select(iota < rem.to_u8(), raw, zero) }
+        let is_up = std.simd.u8x64.in_range(chunk, 'A', 'Z')
+        let is_lo = std.simd.u8x64.in_range(chunk, 'a', 'z')
+        let is_dg = std.simd.u8x64.in_range(chunk, '0', '9')
+        let lower_b = std.simd.u8x64.select(is_lo, ff, zero)
+        let cap_b = std.simd.u8x64.select(is_up, ff, zero) & std.simd.u8x64.alignr(prev_lower_b, lower_b, 63)
+        let delim_b = std.simd.u8x64.select(is_up | is_lo | is_dg | (chunk > 127), zero, ff)
+        let delim_mask_b = std.simd.u8x64.alignr(prev_delim_b, delim_b, 63) & ~delim_b
+        let bonuses = (delim_mask_b & delim_bonus).sat_add(cap_b & cap_bonus).sat_add(prefix).sat_add(match_score)
+        prev_lower_b = lower_b
+        prev_delim_b = delim_b
+        let keep = col + 1 < chunks
+        let up_gap = zero
+        let prev_row = zero
+        let old_above = zero
+        let row = zero
+        for r in 1..(n + 1) {
+            let off = r * 64
+            let adj = if col == 0 { zero } else { std.simd.u8x64.load_slice(m.prev_scores8, off) }
+            let amm = if col == 0 { zero } else { std.simd.u8x64.load_slice(m.prev_masks8, off) }
+            let ex = chunk == std.simd.u8x64.splat(m.needle[r - 1])
+            let mmb = std.simd.u8x64.select(ex | (chunk == std.simd.u8x64.splat(m.flip[r - 1])), ff, zero)
+            let exb = std.simd.u8x64.select(ex, ff, zero)
+            let diag = std.simd.u8x64.alignr(old_above, prev_row, 63)
+            diag = diag.sat_add(mmb & bonuses).sat_sub(mismatch).sat_add(exb & case_bonus)
+            let up = prev_row.sat_sub(gex).sat_sub(up_gap & gop)
+            row = std.simd.u8x64.max(diag, up)
+            row = gap_step(row, adj, mmb, amm, gop, gex, 63)
+            row = gap_step(row, adj, mmb, amm, gop, gex2, 62)
+            row = gap_step(row, adj, mmb, amm, gop, gex4, 60)
+            row = gap_step(row, adj, mmb, amm, gop, gex8, 56)
+            row = gap_step(row, adj, mmb, amm, gop, gex16, 48)
+            row = gap_step(row, adj, mmb, amm, gop, gex32, 32)
+            if keep {
+                std.simd.u8x64.store_slice(row, mut m.prev_scores8, off)
+                std.simd.u8x64.store_slice(mmb, mut m.prev_masks8, off)
+            }
+            old_above = adj
+            prev_row = row
+            up_gap = mmb
+        }
+        let cmax = hmax64(row)
+        if cmax > max_score {
+            max_score = cmax
+            end_col = cbase + (row == std.simd.u8x64.splat(cmax)).bitmask().trailing_zeros()
+        }
+        prefix = zero
+    }
+    m.end_col = end_col
+    max_score.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Smith-Waterman, 32 u16 lanes (AVX-512 u16 backend). Blood has no 32-lane u16
+// vector, so the 32 lanes are two `simd<i16, 16>` halves. Lane shifts go through the
+// byte view of each half (`alignr` on 32 bytes; the store/load pair that reinterprets a
+// vector compiles to nothing). Scores stay below 32768 for the needle lengths this
+// kernel accepts, so signed lanes with an explicit clamp at zero reproduce frizbee's
+// saturating unsigned arithmetic exactly.
+// ---------------------------------------------------------------------------
+
+const IOTA32: [u8; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+
+@inline(always)
+priv fn hmax32(v: simd<u8, 32>) -> u8 {
+    let a = std.simd.u8x32.max(v, std.simd.u8x32.alignr(v, v, 16))
+    let b = std.simd.u8x32.max(a, std.simd.u8x32.alignr(a, a, 8))
+    let c = std.simd.u8x32.max(b, std.simd.u8x32.alignr(b, b, 4))
+    let d = std.simd.u8x32.max(c, std.simd.u8x32.alignr(c, c, 2))
+    let e = std.simd.u8x32.max(d, std.simd.u8x32.alignr(d, d, 1))
+    e.lane(0)
+}
+
+/// Longest needle the i16 kernel takes: each needle byte adds less than 64 to a cell, so
+/// every cell stays below 32768. Longer needles use the scalar lane model.
+pub const MAX_PLANE_NEEDLE: u64 = 500
+
+priv fn u16_constants_fit(s: Scoring) -> bool {
+    // the most one needle byte can add to a cell (the kernel adds `match + mismatch` and
+    // subtracts the mismatch penalty again, so the splat itself must fit a byte too)
+    let per_byte = s.delimiter_bonus.to_u64() + s.capitalization_bonus.to_u64() + s.prefix_bonus.to_u64() + s.match_score.to_u64() + s.mismatch_penalty.to_u64() + s.matching_case_bonus.to_u64()
+    per_byte < 64 && s.gap_extend_penalty.to_u64() * 16 + s.gap_open_penalty.to_u64() <= 255
+}
+
+const IOTA16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Reinterprets 16 i16 lanes as 32 bytes.
+@inline(always)
+priv fn w2b(v: simd<i16, 16>, mut sc: [u8; 64], at: u64) -> simd<u8, 32> {
+    std.simd.i16x16.store(v, mut sc, at)
+    std.simd.u8x32.load_slice(sc, at)
+}
+
+/// Reinterprets 32 bytes as 16 i16 lanes.
+@inline(always)
+priv fn b2w(v: simd<u8, 32>, mut sc: [u8; 64], at: u64) -> simd<i16, 16> {
+    std.simd.u8x32.store_slice(v, mut sc, at)
+    std.simd.i16x16.load(sc, at)
+}
+
+/// `cur` shifted up by `16 - k / 2` lanes, the vacated low lanes filled from the top of `prev`.
+@inline(always)
+priv fn shift_w(prev: simd<i16, 16>, cur: simd<i16, 16>, k: u32, mut sc: [u8; 64]) -> simd<i16, 16> {
+    b2w(std.simd.u8x32.alignr(w2b(prev, mut sc, 0), w2b(cur, mut sc, 32), k), mut sc, 0)
+}
+
+/// The low and high 16 bytes of a 32-byte vector, widened to i16 lanes.
+@inline(always)
+priv fn widen_halves(v: simd<u8, 32>, mut sc: [u8; 64]) -> (simd<i16, 16>, simd<i16, 16>) {
+    std.simd.u8x32.store_slice(v, mut sc, 0)
+    (std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(sc, 0)), std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(sc, 16)))
+}
+
+@inline(always)
+priv fn hmax_w(v: simd<i16, 16>, mut sc: [u8; 64]) -> i16 {
+    let a = std.simd.i16x16.max(v, shift_w(v, v, 16, mut sc))
+    let b = std.simd.i16x16.max(a, shift_w(a, a, 8, mut sc))
+    let c = std.simd.i16x16.max(b, shift_w(b, b, 4, mut sc))
+    let d = std.simd.i16x16.max(c, shift_w(c, c, 2, mut sc))
+    d.lane(0)
+}
+
+/// The u16 backend's kernel. Scores start small, so each 32-column chunk runs its first rows
+/// in u8 arithmetic (one 32-byte vector per row) and only moves to the i16 pair once a row
+/// gets within `headroom` of 255. Both halves compute the same 32-lane recurrence, and a u8
+/// row is exact whenever the rows feeding it are at most `limit`, which is what the switch
+/// guarantees. A chunk never stays in u8 past the row where the chunk before it switched, so
+/// the state handed across chunks is always readable: rows up to `prev_last8` are u8 rows in
+/// `prev_lo`, the rest are i16 top halves in `prev_w`.
+priv fn sw_u16_mixed(mut m: Matcher, hay: [u8], base: u64, len: u64, include_prefix: bool) -> u16 {
+    let n = m.needle.len()
+    let s = m.scoring
+    let headroom = s.delimiter_bonus.to_u64() + s.capitalization_bonus.to_u64() + s.prefix_bonus.to_u64() + s.match_score.to_u64() + s.mismatch_penalty.to_u64() + s.matching_case_bonus.to_u64()
+    let limit_v = std.simd.u8x32.splat((255 - headroom).to_u8())
+    let sc: [u8; 64] = [0; 64]
+    let zero8 = std.simd.u8x32.splat(0)
+    let ff = std.simd.u8x32.splat(255)
+    let iota = std.simd.u8x32.from_array(IOTA32)
+    let iota16 = std.simd.u8x16.from_array(IOTA16)
+    let zero16 = std.simd.u8x16.splat(0)
+    let zw = std.simd.i16x16.splat(0)
+    let ge = s.gap_extend_penalty.to_u8()
+    let go = ssub(s.gap_open_penalty, s.gap_extend_penalty).to_u8()
+    let gex = std.simd.u8x32.splat(ge)
+    let gex2 = std.simd.u8x32.splat(ge * 2)
+    let gex4 = std.simd.u8x32.splat(ge * 4)
+    let gex8 = std.simd.u8x32.splat(ge * 8)
+    let gex16 = std.simd.u8x32.splat(ge * 16)
+    let gop = std.simd.u8x32.splat(go)
+    let up_plain = std.simd.i16x16.splat(ge.to_i16())
+    let up_open = std.simd.i16x16.splat(ge.to_i16() + go.to_i16())
+    let miss = std.simd.i16x16.splat(0 - s.mismatch_penalty.to_i16())
+    let case_w = std.simd.i16x16.splat(s.matching_case_bonus.to_i16())
+    let match_score = std.simd.u8x32.splat((s.match_score + s.mismatch_penalty).to_u8())
+    let mismatch = std.simd.u8x32.splat(s.mismatch_penalty.to_u8())
+    let case_bonus = std.simd.u8x32.splat(s.matching_case_bonus.to_u8())
+    let cap_bonus = std.simd.u8x32.splat(s.capitalization_bonus.to_u8())
+    let delim_bonus = std.simd.u8x32.splat(s.delimiter_bonus.to_u8())
+    let prefix = if include_prefix { std.simd.u8x32.select(iota == 0, std.simd.u8x32.splat(s.prefix_bonus.to_u8()), zero8) } else { zero8 }
+    let prev_lower_b = zero8
+    let prev_delim_b = zero8
+    let max_score: u16 = 0
+    let end_col: u64 = 0
+    let prev_last8 = n
+    let chunks = (len + 31) / 32
+    for col in 0..chunks {
+        let cbase = col * 32
+        let rem = len - cbase
+        let raw = std.simd.u8x32.load_slice(hay, base + cbase)
+        let chunk = if rem >= 32 { raw } else { std.simd.u8x32.select(iota < rem.to_u8(), raw, zero8) }
+        let is_up = std.simd.u8x32.in_range(chunk, 'A', 'Z')
+        let is_lo = std.simd.u8x32.in_range(chunk, 'a', 'z')
+        let is_dg = std.simd.u8x32.in_range(chunk, '0', '9')
+        let lower_b = std.simd.u8x32.select(is_lo, ff, zero8)
+        let cap_b = std.simd.u8x32.select(is_up, ff, zero8) & std.simd.u8x32.alignr(prev_lower_b, lower_b, 31)
+        let delim_b = std.simd.u8x32.select(is_up | is_lo | is_dg | (chunk > 127), zero8, ff)
+        let delim_mask_b = std.simd.u8x32.alignr(prev_delim_b, delim_b, 31) & ~delim_b
+        let bonuses = (delim_mask_b & delim_bonus) + (cap_b & cap_bonus) + prefix + match_score
+        prev_lower_b = lower_b
+        prev_delim_b = delim_b
+        let keep = col + 1 < chunks
+        let first = col == 0
+        // u8 rows
+        let up_gap = zero8
+        let prev_row = zero8
+        let old_above = zero8
+        let row = zero8
+        let last8: u64 = 0
+        while last8 < prev_last8 {
+            let r = last8 + 1
+            let off = r * 32
+            let adj = if first { zero8 } else { std.simd.u8x32.load_slice(m.prev_lo, off) }
+            let amm = if first { zero8 } else { std.simd.u8x32.load_slice(m.prev_mm, off) }
+            let ex = chunk == std.simd.u8x32.splat(m.needle[r - 1])
+            let mmb = std.simd.u8x32.select(ex | (chunk == std.simd.u8x32.splat(m.flip[r - 1])), ff, zero8)
+            let exb = std.simd.u8x32.select(ex, ff, zero8)
+            let diag = std.simd.u8x32.alignr(old_above, prev_row, 31).sat_add(mmb & bonuses).sat_sub(mismatch).sat_add(exb & case_bonus)
+            let up = prev_row.sat_sub(gex).sat_sub(up_gap & gop)
+            row = std.simd.u8x32.max(diag, up)
+            row = std.simd.u8x32.max(row, std.simd.u8x32.alignr(adj, row, 31).sat_sub(gex + (gop & std.simd.u8x32.alignr(amm, mmb, 31))))
+            row = std.simd.u8x32.max(row, std.simd.u8x32.alignr(adj, row, 30).sat_sub(gex2 + (gop & std.simd.u8x32.alignr(amm, mmb, 30))))
+            row = std.simd.u8x32.max(row, std.simd.u8x32.alignr(adj, row, 28).sat_sub(gex4 + (gop & std.simd.u8x32.alignr(amm, mmb, 28))))
+            row = std.simd.u8x32.max(row, std.simd.u8x32.alignr(adj, row, 24).sat_sub(gex8 + (gop & std.simd.u8x32.alignr(amm, mmb, 24))))
+            row = std.simd.u8x32.max(row, std.simd.u8x32.alignr(adj, row, 16).sat_sub(gex16 + (gop & std.simd.u8x32.alignr(amm, mmb, 16))))
+            if keep {
+                std.simd.u8x32.store_slice(row, mut m.prev_lo, off)
+                std.simd.u8x32.store_slice(mmb, mut m.prev_mm, off)
+            }
+            old_above = adj
+            prev_row = row
+            up_gap = mmb
+            last8 = r
+            // a row above `limit` is still exact itself, but the next one might saturate
+            if (std.simd.u8x32.max(row, limit_v) == limit_v).bitmask() != std.u32.MAX { break }
+        }
+        if last8 == n {
+            let cmax = hmax32(row)
+            if cmax.to_u16() > max_score {
+                max_score = cmax.to_u16()
+                end_col = cbase + (row == std.simd.u8x32.splat(cmax)).bitmask().to_u64().trailing_zeros()
+            }
+        } else {
+            // i16 rows, continuing from u8 row `last8` (or from the empty row 0)
+            let raw_lo = std.simd.u8x16.load_slice(hay, base + cbase)
+            let raw_hi = std.simd.u8x16.load_slice(hay, base + cbase + 16)
+            let c_lo = if rem >= 16 { raw_lo } else { std.simd.u8x16.select(iota16 < rem.to_u8(), raw_lo, zero16) }
+            let c_hi = if rem >= 32 { raw_hi } else if rem > 16 { std.simd.u8x16.select(iota16 < (rem - 16).to_u8(), raw_hi, zero16) } else { zero16 }
+            let (bonus_lo, bonus_hi) = widen_halves(bonuses, mut sc)
+            let gain_lo = std.simd.i16x16.wrapping_add(bonus_lo, miss)
+            let gain_hi = std.simd.i16x16.wrapping_add(bonus_hi, miss)
+            let gain_case_lo = std.simd.i16x16.wrapping_add(gain_lo, case_w)
+            let gain_case_hi = std.simd.i16x16.wrapping_add(gain_hi, case_w)
+            let (start_lo, start_hi) = widen_halves(prev_row, mut sc)
+            let (_above_lo, above_hi) = widen_halves(old_above, mut sc)
+            let prev_lo = start_lo
+            let prev_hi = start_hi
+            let old_hi = above_hi
+            let up_lo = std.simd.boolx16.splat(false)
+            let up_hi = std.simd.boolx16.splat(false)
+            if last8 > 0 {
+                let pn = std.simd.u8x16.splat(m.needle[last8 - 1])
+                let pf = std.simd.u8x16.splat(m.flip[last8 - 1])
+                up_lo = (c_lo == pn) | (c_lo == pf)
+                up_hi = (c_hi == pn) | (c_hi == pf)
+            }
+            let row_lo = zw
+            let row_hi = zw
+            for r in (last8 + 1)..(n + 1) {
+                let off = r * 32
+                // only the top half of the previous chunk can reach into this one (shifts <= 16)
+                let adj_hi = if first {
+                    zw
+                } else if r <= prev_last8 {
+                    std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(m.prev_lo, off + 16))
+                } else {
+                    std.simd.i16x16.load_slice(m.prev_w, off + 16)
+                }
+                let amm = if first { zero8 } else { std.simd.u8x32.load_slice(m.prev_mm, off) }
+                let nc = m.needle[r - 1]
+                let fc = m.flip[r - 1]
+                let mm8 = std.simd.u8x32.select((chunk == std.simd.u8x32.splat(nc)) | (chunk == std.simd.u8x32.splat(fc)), ff, zero8)
+                let ex_lo = c_lo == std.simd.u8x16.splat(nc)
+                let ex_hi = c_hi == std.simd.u8x16.splat(nc)
+                let mm_lo = ex_lo | (c_lo == std.simd.u8x16.splat(fc))
+                let mm_hi = ex_hi | (c_hi == std.simd.u8x16.splat(fc))
+                let step_lo = std.simd.i16x16.select(mm_lo, std.simd.i16x16.select(ex_lo, gain_case_lo, gain_lo), miss)
+                let step_hi = std.simd.i16x16.select(mm_hi, std.simd.i16x16.select(ex_hi, gain_case_hi, gain_hi), miss)
+                let d_lo = std.simd.i16x16.wrapping_add(shift_w(old_hi, prev_lo, 30, mut sc), step_lo)
+                let d_hi = std.simd.i16x16.wrapping_add(shift_w(prev_lo, prev_hi, 30, mut sc), step_hi)
+                let u_lo = std.simd.i16x16.wrapping_sub(prev_lo, std.simd.i16x16.select(up_lo, up_open, up_plain))
+                let u_hi = std.simd.i16x16.wrapping_sub(prev_hi, std.simd.i16x16.select(up_hi, up_open, up_plain))
+                row_lo = std.simd.i16x16.max(std.simd.i16x16.max(d_lo, u_lo), zw)
+                row_hi = std.simd.i16x16.max(std.simd.i16x16.max(d_hi, u_hi), zw)
+                let (p1l, p1h) = widen_halves(gex + (gop & std.simd.u8x32.alignr(amm, mm8, 31)), mut sc)
+                let (p2l, p2h) = widen_halves(gex2 + (gop & std.simd.u8x32.alignr(amm, mm8, 30)), mut sc)
+                let (p3l, p3h) = widen_halves(gex4 + (gop & std.simd.u8x32.alignr(amm, mm8, 28)), mut sc)
+                let (p4l, p4h) = widen_halves(gex8 + (gop & std.simd.u8x32.alignr(amm, mm8, 24)), mut sc)
+                let (p5l, p5h) = widen_halves(gex16 + (gop & std.simd.u8x32.alignr(amm, mm8, 16)), mut sc)
+                let a1 = std.simd.i16x16.wrapping_sub(shift_w(adj_hi, row_lo, 30, mut sc), p1l)
+                let b1 = std.simd.i16x16.wrapping_sub(shift_w(row_lo, row_hi, 30, mut sc), p1h)
+                row_lo = std.simd.i16x16.max(row_lo, a1)
+                row_hi = std.simd.i16x16.max(row_hi, b1)
+                let a2 = std.simd.i16x16.wrapping_sub(shift_w(adj_hi, row_lo, 28, mut sc), p2l)
+                let b2 = std.simd.i16x16.wrapping_sub(shift_w(row_lo, row_hi, 28, mut sc), p2h)
+                row_lo = std.simd.i16x16.max(row_lo, a2)
+                row_hi = std.simd.i16x16.max(row_hi, b2)
+                let a3 = std.simd.i16x16.wrapping_sub(shift_w(adj_hi, row_lo, 24, mut sc), p3l)
+                let b3 = std.simd.i16x16.wrapping_sub(shift_w(row_lo, row_hi, 24, mut sc), p3h)
+                row_lo = std.simd.i16x16.max(row_lo, a3)
+                row_hi = std.simd.i16x16.max(row_hi, b3)
+                let a4 = std.simd.i16x16.wrapping_sub(shift_w(adj_hi, row_lo, 16, mut sc), p4l)
+                let b4 = std.simd.i16x16.wrapping_sub(shift_w(row_lo, row_hi, 16, mut sc), p4h)
+                row_lo = std.simd.i16x16.max(row_lo, a4)
+                row_hi = std.simd.i16x16.max(row_hi, b4)
+                let a5 = std.simd.i16x16.wrapping_sub(adj_hi, p5l)
+                let b5 = std.simd.i16x16.wrapping_sub(row_lo, p5h)
+                row_lo = std.simd.i16x16.max(row_lo, a5)
+                row_hi = std.simd.i16x16.max(row_hi, b5)
+                if keep {
+                    std.simd.i16x16.store_slice(row_hi, mut m.prev_w, off + 16)
+                    std.simd.u8x32.store_slice(mm8, mut m.prev_mm, off)
+                }
+                old_hi = adj_hi
+                prev_lo = row_lo
+                prev_hi = row_hi
+                up_lo = mm_lo
+                up_hi = mm_hi
+            }
+            let cmax = hmax_w(std.simd.i16x16.max(row_lo, row_hi), mut sc)
+            if cmax.to_u16() > max_score {
+                max_score = cmax.to_u16()
+                let top = std.simd.i16x16.splat(cmax)
+                let lanes = (row_lo == top).bitmask().to_u64() | ((row_hi == top).bitmask().to_u64() << 16)
+                end_col = cbase + lanes.trailing_zeros()
+            }
+        }
+        prev_last8 = last8
+        prefix = zero8
+    }
+    m.end_col = end_col
+    max_score
+}
+
+// ---------------------------------------------------------------------------
+// Greedy fallback for haystacks longer than MAX_HAYSTACK_LEN
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Greedy {
+    ok: bool
+    score: u16
+    last: u64
+}
+
+priv fn match_greedy(needle: [u8], flip: [u8], s: Scoring, hay: [u8], base: u64, len: u64, include_prefix: bool) -> Greedy {
+    let n = needle.len()
+    if n > len { return Greedy { ok: false, score: 0, last: 0 } }
+    let score: u16 = 0
+    let last: u64 = 0
+    let hi: u64 = 0
+    let delimiter_bonus_enabled = false
+    let prev_lower = false
+    let prev_delim = false
+    for ni in 0..n {
+        let nc = needle[ni]
+        let fc = flip[ni]
+        let start_idx = hi
+        let matched = false
+        while hi <= len - n + ni {
+            let c = hay[base + hi]
+            let up = is_upper(c)
+            let lo = is_lower(c)
+            let delim = c < 128 && !(lo || up || is_digit(c))
+            if !delim { delimiter_bonus_enabled = true }
+            if nc != c && fc != c {
+                prev_delim = delimiter_bonus_enabled && delim
+                prev_lower = lo
+                hi += 1
+                continue
+            }
+            score = std.u16.saturating_add(score, s.match_score)
+            if hi != start_idx && ni != 0 {
+                let gap_len = std.num.min(hi - start_idx - 1, 65535).to_u16()
+                let pen = std.u16.saturating_add(s.gap_open_penalty, std.u16.saturating_mul(s.gap_extend_penalty, gap_len))
+                score = ssub(score, pen)
+            }
+            if nc == c { score = std.u16.saturating_add(score, s.matching_case_bonus) }
+            if up && prev_lower { score = std.u16.saturating_add(score, s.capitalization_bonus) }
+            if include_prefix && hi == 0 { score = std.u16.saturating_add(score, s.prefix_bonus) }
+            if prev_delim && !delim { score = std.u16.saturating_add(score, s.delimiter_bonus) }
+            prev_delim = delimiter_bonus_enabled && delim
+            prev_lower = lo
+            last = hi
+            hi += 1
+            matched = true
+            break
+        }
+        if !matched { return Greedy { ok: false, score: 0, last: 0 } }
+    }
+    Greedy { ok: true, score, last }
+}
+
+// ---------------------------------------------------------------------------
+// Matching one haystack
+// ---------------------------------------------------------------------------
+
+pub fn Matcher.match_one(mut m: Matcher, mut x: SwScratch, hay: [u8], base: u64, len: u64, index: u32) -> Option<Match> {
+    if len < m.min_haystack_len { return .None }
+    let w = if m.max_typos == 2 { prefilter_2_typos(m, hay, base, len) } else { prefilter_many_typos(mut m, hay, base, len) }
+    if !w.ok { return .None }
+    let sp = std.u64.saturating_sub(w.start, 1)
+    let include_exact = sp == 0 && w.end == len
+    let tlen = w.end - sp
+    let n = m.needle.len()
+    let score: u16 = 0
+    let end_col: u64 = 0
+    if tlen > MAX_HAYSTACK_LEN {
+        let g = match_greedy(m.needle, m.flip, m.scoring, hay, base + sp, tlen, sp == 0)
+        if g.ok { score = g.score }
+        let e = match_greedy(m.needle, m.flip, m.scoring, hay, base + sp, tlen, true)
+        if e.ok { end_col = std.num.min(e.last, 65535) }
+    } else if m.use_u8 {
+        if m.force_scalar {
+            score = sw_scalar(m.needle, m.flip, m.scoring, hay, base + sp, tlen, sp == 0, LANES8, 255, mut m.prev_scores16, mut m.prev_masks16, mut x, mut end_col)
+        } else {
+            score = sw_u8(mut m, hay, base + sp, tlen, sp == 0)
+            end_col = m.end_col
+        }
+    } else if m.force_scalar || !m.u16_simd {
+        score = sw_scalar(m.needle, m.flip, m.scoring, hay, base + sp, tlen, sp == 0, LANES16, 65535, mut m.prev_scores16, mut m.prev_masks16, mut x, mut end_col)
+    } else {
+        score = sw_u16_mixed(mut m, hay, base + sp, tlen, sp == 0)
+        end_col = m.end_col
+    }
+    let exact = false
+    if include_exact && tlen == n {
+        exact = true
+        for i in 0..n {
+            if hay[base + sp + i] != m.needle[i] {
+                exact = false
+                break
+            }
+        }
+    }
+    if exact { score = std.u16.saturating_add(score, m.scoring.exact_match_bonus) }
+    let ec = std.num.min(end_col, 65535) + std.num.min(sp, 65535)
+    .Some(Match { index, score, end_col: std.num.min(ec, 65535).to_u16(), exact })
+}

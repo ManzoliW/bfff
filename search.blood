@@ -1,0 +1,620 @@
+namespace bfff
+
+// Fuzzy file search: port of crates/fff-core/src/score.rs and index/constraints.rs.
+// Frecency, git status/recency and query-history ("combo") boosts are not ported; they
+// contribute zero, exactly as in fff when no database or repository is present.
+
+@derive(Copy, Eq)
+pub enum MatchType {
+    ExactFilename
+    FuzzyFilename
+    ExactPath
+    FuzzyPath
+    Frecency
+}
+
+pub fn MatchType.name(t: MatchType) -> str {
+    match t {
+        .ExactFilename => "exact_filename",
+        .FuzzyFilename => "fuzzy_filename",
+        .ExactPath => "exact_path",
+        .FuzzyPath => "fuzzy_path",
+        .Frecency => "frecency",
+    }
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub file: u32
+    pub total: i64
+    pub base: i64
+    pub filename_bonus: i64
+    pub distance_penalty: i64
+    pub current_file_penalty: i64
+    pub path_alignment_bonus: i64
+    pub match_type: MatchType
+}
+
+pub struct SearchOptions {
+    pub limit: u64 = 50
+    pub offset: u64 = 0
+    pub current_file: str = ""
+    pub threads: u64 = 1
+}
+
+pub struct SearchResult {
+    pub hits: Vec<Hit>
+    pub total_matched: u64
+    pub unsupported: str
+}
+
+// ---------------------------------------------------------------------------
+// Constraints
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a[i]) != lower(b[i]) { return false }
+    }
+    true
+}
+
+priv fn file_has_extension(name: [u8], ext: [u8]) -> bool {
+    if name.len() <= ext.len() + 1 { return false }
+    let start = name.len() - ext.len() - 1
+    name[start] == '.' && eq_ignore_case(name[start + 1..name.len()], ext)
+}
+
+@inline(always)
+priv fn is_boundary(path: [u8], at: u64) -> bool {
+    at >= path.len() || (path[at] & 0xC0) != 0x80
+}
+
+priv fn path_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        let sx = x == '/' || x == '\\'
+        let sy = y == '/' || y == '\\'
+        if sx && sy { continue }
+        if lower(x) != lower(y) { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn is_sep(c: u8) -> bool { c == '/' || c == '\\' }
+
+priv fn path_contains_segment(path: [u8], seg: [u8]) -> bool {
+    let n = seg.len()
+    if path.len() > n && is_sep(path[n]) && is_boundary(path, n) && path_slice_eq(path[0..n], seg) {
+        return true
+    }
+    if path.len() < n + 2 { return false }
+    let lim = path.len() - (n + 1)
+    for i in 0..lim {
+        if is_sep(path[i]) {
+            let start = i + 1
+            let end = start + n
+            if end < path.len() && is_sep(path[end]) && is_boundary(path, start) && is_boundary(path, end) && path_slice_eq(path[start..end], seg) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// ASCII case-insensitive substring search (`needle` is lowered on the fly).
+priv fn contains_ignore_case(hay: [u8], needle: [u8]) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    if n > hay.len() { return false }
+    for at in 0..(hay.len() - n + 1) {
+        let ok = true
+        for i in 0..n {
+            if lower(hay[at + i]) != lower(needle[i]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn first_unsupported(cs: Vec<Constraint>) -> str {
+    for i in 0..cs.len() {
+        if cs[i].kind is .Glob { return "glob constraints (${cs[i].text}) are not ported" }
+    }
+    ""
+}
+
+pub fn constraints_match(cs: Vec<Constraint>, path: [u8], fname: u64) -> bool {
+    let any_ext = false
+    let ext_ok = false
+    for i in 0..cs.len() {
+        if cs[i].kind is .Extension && !cs[i].negate {
+            any_ext = true
+            if file_has_extension(path[fname..path.len()], cs[i].text) { ext_ok = true }
+        }
+    }
+    if any_ext && !ext_ok { return false }
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if c.kind is .Extension && !c.negate { continue }
+        let raw = match c.kind {
+            .Extension => file_has_extension(path[fname..path.len()], c.text),
+            .PathSegment => path_contains_segment(path, c.text),
+            .Text => contains_ignore_case(path, c.text),
+            // no repository state in this port: every file has no git status
+            .GitStatus => c.text == "clean",
+            .FileType => true,
+            .Glob => true,
+        }
+        if raw == c.negate { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Ranking helpers
+// ---------------------------------------------------------------------------
+
+/// fff's `compare_file_scores`: total desc, then mtime desc, then index order.
+@inline(always)
+priv fn better(ix: Index, a: Hit, b: Hit) -> bool {
+    if a.total != b.total { return a.total > b.total }
+    let ma = ix.mtime[a.file.to_u64()]
+    let mb = ix.mtime[b.file.to_u64()]
+    if ma != mb { return ma > mb }
+    a.file < b.file
+}
+
+priv fn sort_hits(ix: Index, mut v: Vec<Hit>) {
+    v.sort_unstable_by { a, b =>
+        if better(ix, a, b) { Ordering.Less } else if better(ix, b, a) { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+/// Keeps the best `keep` hits seen so far (unordered) in O(1) amortized per push.
+pub struct TopK {
+    priv keep: u64
+    priv items: Vec<Hit>
+    priv has_cutoff: bool
+    priv cutoff: Hit
+}
+
+priv fn zero_hit() -> Hit {
+    Hit { file: 0, total: 0, base: 0, filename_bonus: 0, distance_penalty: 0, current_file_penalty: 0, path_alignment_bonus: 0, match_type: .Frecency }
+}
+
+pub fn TopK.new(keep: u64) -> TopK {
+    TopK { keep, items: Vec.with_capacity(keep * 2 + 1), has_cutoff: false, cutoff: zero_hit() }
+}
+
+priv fn TopK.shrink(mut t: TopK, ix: Index) {
+    if t.items.len() <= t.keep { return }
+    sort_hits(ix, mut t.items)
+    t.items.truncate(t.keep)
+    t.cutoff = t.items[t.keep - 1]
+    t.has_cutoff = true
+}
+
+@inline(always)
+pub fn TopK.push(mut t: TopK, ix: Index, h: Hit) {
+    if t.keep == 0 { return }
+    if t.has_cutoff && !better(ix, h, t.cutoff) { return }
+    t.items.push(h)
+    if t.items.len() >= t.keep * 2 { t.shrink(ix) }
+}
+
+pub fn TopK.into_items(move t: TopK) -> Vec<Hit> { t.items }
+
+/// The page `[offset, offset + limit)` of the best hits, best first.
+priv fn TopK.page(mut t: TopK, ix: Index, offset: u64, limit: u64) -> Vec<Hit> {
+    sort_hits(ix, mut t.items)
+    let out: Vec<Hit> = []
+    let end = std.num.min(t.items.len(), offset + limit)
+    let i = offset
+    while i < end {
+        out.push(t.items[i])
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Directory distance (path_utils.rs `DirectoryDistance`)
+// ---------------------------------------------------------------------------
+
+/// Byte ranges of `std::path::Components` for a unix path: `/` root, then every non-empty
+/// segment, dropping `.` except as the very first component of a relative path.
+priv fn components(p: [u8], mut out: Vec<u64>) {
+    out.clear()
+    let i: u64 = 0
+    let first = true
+    if p.len() > 0 && p[0] == '/' {
+        out.push(0)
+        out.push(1)
+        first = false
+    }
+    while i < p.len() {
+        while i < p.len() && p[i] == '/' { i += 1 }
+        if i >= p.len() { break }
+        let s = i
+        while i < p.len() && p[i] != '/' { i += 1 }
+        let dot = i - s == 1 && p[s] == '.'
+        if !dot || first {
+            out.push(s)
+            out.push(i)
+        }
+        first = false
+    }
+}
+
+pub struct Distance {
+    priv current: Vec<u8>
+    priv comps: Vec<u64>
+    priv depth: u64
+    priv scratch: Vec<u64>
+}
+
+pub fn Distance.new(current_file: [u8]) -> Distance {
+    let d = Distance { current: std.slice.to_vec(current_file), comps: [], depth: 0, scratch: [] }
+    components(d.current, mut d.comps)
+    // `Path::parent`: drop the last component unless the path is empty or just the root
+    let n = d.comps.len() / 2
+    if n > 0 {
+        let last_is_root = d.comps[(n - 1) * 2] == 0 && d.comps[(n - 1) * 2 + 1] == 1 && d.current[0] == '/'
+        if last_is_root && n == 1 {
+            d.comps.clear()
+        } else {
+            d.comps.truncate((n - 1) * 2)
+        }
+    }
+    d.depth = d.comps.len() / 2
+    d
+}
+
+pub fn Distance.penalty(mut d: Distance, dir: [u8]) -> i64 {
+    components(dir, mut d.scratch)
+    let n = std.num.min(d.depth, d.scratch.len() / 2)
+    let common: u64 = 0
+    while common < n {
+        let a = d.current[d.comps[common * 2]..d.comps[common * 2 + 1]]
+        let b = dir[d.scratch[common * 2]..d.scratch[common * 2 + 1]]
+        if !bytes_eq(a, b) { break }
+        common += 1
+    }
+    0 - std.num.min(d.depth - common, 20).to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Scoring one path match (score.rs `score_match`)
+// ---------------------------------------------------------------------------
+
+priv fn is_special_entry_point_file(name: [u8]) -> bool {
+    bytes_eq(name, "mod.rs") || bytes_eq(name, "lib.rs") || bytes_eq(name, "main.rs") || bytes_eq(name, "index.js") || bytes_eq(name, "index.jsx") || bytes_eq(name, "index.ts") || bytes_eq(name, "index.tsx") || bytes_eq(name, "index.mjs") || bytes_eq(name, "index.cjs") || bytes_eq(name, "index.vue") || bytes_eq(name, "__init__.py") || bytes_eq(name, "__main__.py") || bytes_eq(name, "main.go") || bytes_eq(name, "main.c") || bytes_eq(name, "index.php") || bytes_eq(name, "main.rb") || bytes_eq(name, "index.rb")
+}
+
+priv fn common_suffix_len_ignore_case(path: [u8], other: [u8]) -> u64 {
+    let n = std.num.min(path.len(), other.len())
+    let m: u64 = 0
+    while m < n && lower(path[path.len() - 1 - m]) == lower(other[other.len() - 1 - m]) { m += 1 }
+    m
+}
+
+/// Per-worker scoring state (fff's `ScoreBuffers`).
+pub struct Scorer {
+    priv main: Vec<u8>
+    priv has_sep: bool
+    priv check_filename: bool
+    priv use_current: bool
+    priv current: Vec<u8>
+    priv distance: Distance
+    priv fname_matcher: Matcher
+    priv scratch: SwScratch
+    priv last_dir_start: u64
+    priv last_dir_len: u64
+    priv last_penalty: i64
+}
+
+pub fn Scorer.new(main: [u8], has_sep: bool, check_filename: bool, current: [u8], max_typos: u64, scoring: Scoring) -> Scorer {
+    Scorer {
+        main: std.slice.to_vec(main),
+        has_sep,
+        check_filename,
+        use_current: current.len() > 0,
+        current: std.slice.to_vec(current),
+        distance: Distance.new(current),
+        fname_matcher: Matcher.new(main, max_typos, scoring),
+        scratch: SwScratch.new(),
+        last_dir_start: std.u64.MAX,
+        last_dir_len: 0,
+        last_penalty: 0,
+    }
+}
+
+pub fn Scorer.score(mut sc: Scorer, ix: Index, pm: Match) -> Hit {
+    let fi = pm.index.to_u64()
+    let start = ix.start[fi].to_u64()
+    let plen = ix.len[fi].to_u64()
+    let fstart = ix.fname[fi].to_u64()
+    let path = ix.arena[start..start + plen]
+    let base = pm.score.to_i64()
+    let needle_len = sc.main.len()
+
+    let distance_penalty: i64 = 0
+    if sc.use_current {
+        // files are grouped by directory, so the previous directory usually repeats
+        let same = sc.last_dir_start != std.u64.MAX && sc.last_dir_len == fstart && bytes_eq(ix.arena[sc.last_dir_start..sc.last_dir_start + fstart], path[0..fstart])
+        if same {
+            distance_penalty = sc.last_penalty
+        } else {
+            distance_penalty = sc.distance.penalty(path[0..fstart])
+            sc.last_dir_start = start
+            sc.last_dir_len = fstart
+            sc.last_penalty = distance_penalty
+        }
+    }
+
+    let match_start_approx = std.u64.saturating_sub(pm.end_col.to_u64(), std.num.min(needle_len, 65535) - 1)
+    let end_col_filename_match = match_start_approx >= fstart
+    let fname_len = plen - fstart
+    let check_exact = end_col_filename_match && needle_len == fname_len
+    let check_fallback = !end_col_filename_match && sc.check_filename
+    let check_special = !end_col_filename_match && fname_len >= 5 && fname_len <= 11
+    let filename = path[fstart..plen]
+
+    let fm_some = false
+    let fm_exact = false
+    let fm_score: i64 = 0
+    if check_fallback {
+        if sc.fname_matcher.match_one(mut sc.scratch, ix.arena, start + fstart, fname_len, 0) is .Some(fm) {
+            fm_some = true
+            fm_exact = fm.exact
+            fm_score = fm.score.to_i64()
+        }
+    }
+    let is_filename_match = end_col_filename_match || fm_some
+    let is_exact_filename = (fm_some && fm_exact) || (check_exact && eq_ignore_case(sc.main, filename))
+
+    let filename_bonus: i64 = 0
+    if is_exact_filename {
+        filename_bonus = base / 5 * 2
+    } else if is_filename_match {
+        let max_bonus = std.num.min(base / 6, 30)
+        if fm_some {
+            let max_possible = std.num.min(needle_len, 65535).to_i64() * 16
+            let quality = std.num.min(fm_score, max_possible)
+            filename_bonus = max_bonus * quality / max_possible
+        } else {
+            filename_bonus = max_bonus
+        }
+    } else if check_special && is_special_entry_point_file(filename) {
+        filename_bonus = base * 5 / 100
+    }
+
+    let current_file_penalty: i64 = 0
+    if sc.use_current && bytes_eq(path, sc.current) {
+        current_file_penalty = 0 - base / 4
+    }
+
+    let path_alignment_bonus: i64 = 0
+    if sc.has_sep && needle_len > 10 {
+        let common = common_suffix_len_ignore_case(path, sc.main)
+        if common > 10 {
+            let coverage = common * 100 / needle_len
+            if coverage >= 30 { path_alignment_bonus = base * coverage.to_i64() / 100 }
+        }
+    }
+
+    let match_type: MatchType = if is_exact_filename { .ExactFilename } else if is_filename_match { .FuzzyFilename } else if pm.exact { .ExactPath } else { .FuzzyPath }
+    Hit {
+        file: pm.index,
+        total: base + distance_penalty + filename_bonus + current_file_penalty + path_alignment_bonus,
+        base,
+        filename_bonus,
+        distance_penalty,
+        current_file_penalty,
+        path_alignment_bonus,
+        match_type,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search driver (score.rs `fuzzy_match_and_score_files`, `match_fuzzy_parts`)
+// ---------------------------------------------------------------------------
+
+pub const PARALLEL_SCORING_MIN_MATCHES: u64 = 8192
+pub const SCORING_CHUNK_SIZE: u64 = 4096
+
+pub fn fff_scoring(has_upper: bool) -> Scoring {
+    let s = Scoring {}
+    if has_upper {
+        s.capitalization_bonus = 8
+        s.matching_case_bonus = 4
+    } else {
+        s.capitalization_bonus = 0
+        s.matching_case_bonus = 0
+    }
+    s
+}
+
+/// Matches candidates `lo..hi` against one needle. Candidate `k` is file `k` when `all`,
+/// else file `ids[k]`. The emitted `index` is the file id, or `k` itself when `by_pos`.
+priv fn match_span(ix: Index, mut m: Matcher, mut x: SwScratch, all: bool, ids: [u32], by_pos: bool, lo: u64, hi: u64, mut out: Vec<Match>) {
+    let min_len = m.min_haystack_len()
+    for k in lo..hi {
+        let fi: u64 = if all { k } else { ids[k].to_u64() }
+        let len = ix.len[fi].to_u64()
+        if len < min_len { continue }
+        let tag: u32 = if by_pos { k.to_u32() } else { fi.to_u32() }
+        if m.match_one(mut x, ix.arena, ix.start[fi].to_u64(), len, tag) is .Some(hit) {
+            out.push(hit)
+        }
+    }
+}
+
+/// fff's `match_path_range`: one needle over `count` candidates, on up to `threads`
+/// workers that claim ranges of 256..2048 candidates as they finish.
+priv fn match_range(ix: Index, needle: [u8], typos: u64, scoring: Scoring, all: bool, ids: [u32], by_pos: bool, count: u64, threads: u64) -> Vec<Match> needs { std.tasks.Tasks } {
+    let workers = std.num.min(std.num.min(threads, std.tasks.Tasks.width()), (count + 1999) / 2000)
+    if count <= 2000 || workers <= 1 {
+        let m = Matcher.new(needle, typos, scoring)
+        let x = SwScratch.new()
+        let out: Vec<Match> = []
+        match_span(ix, mut m, mut x, all, ids, by_pos, 0, count, mut out)
+        return out
+    }
+    let chunk = std.num.clamp((count + workers * 8 - 1) / (workers * 8), 256, 2048)
+    let chunks = (count + chunk - 1) / chunk
+    let next = std.sync.Atomic.new(0u64)
+    let parts: Vec<Vec<Match>> = std.tasks.run_workers(workers) { _w =>
+        let m = Matcher.new(needle, typos, scoring)
+        let x = SwScratch.new()
+        let out: Vec<Match> = []
+        while true {
+            let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if c >= chunks { break }
+            let lo = c * chunk
+            match_span(ix, mut m, mut x, all, ids, by_pos, lo, std.num.min(lo + chunk, count), mut out)
+        }
+        out
+    }
+    let total: u64 = 0
+    for i in 0..parts.len() { total += parts[i].len() }
+    let out: Vec<Match> = Vec.with_capacity(total)
+    for i in 0..parts.len() {
+        out.append_copy(parts[i])
+    }
+    out
+}
+
+priv fn empty_result(msg: str) -> SearchResult {
+    SearchResult { hits: [], total_matched: 0, unsupported: msg.clone() }
+}
+
+pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std.tasks.Tasks } {
+    let bad = first_unsupported(q.constraints)
+    if bad.len() > 0 { return empty_result(bad) }
+    let n = ix.count()
+    let all = q.constraints.len() == 0
+    let work: Vec<u32> = []
+    if !all {
+        for i in 0..n {
+            let s = ix.start[i].to_u64()
+            if constraints_match(q.constraints, ix.arena[s..s + ix.len[i].to_u64()], ix.fname[i].to_u64()) {
+                work.push(i.to_u32())
+            }
+        }
+        if work.len() == 0 { return empty_result("") }
+    }
+    let wn = if all { n } else { work.len() }
+    let keep = if o.limit == 0 { wn } else { std.u64.saturating_add(o.offset, o.limit) }
+    let limit = if o.limit == 0 { wn } else { o.limit }
+
+    let fuzzy = (q.is_parts && q.parts.len() > 0) || (!q.is_parts && q.parts.len() == 1 && q.parts[0].len() >= 2)
+    if !fuzzy {
+        // no fuzzy text: every candidate scores zero and ties resolve by mtime, then index order
+        let top = TopK.new(keep)
+        for k in 0..wn {
+            let fi: u32 = if all { k.to_u32() } else { work[k] }
+            let h = zero_hit()
+            h.file = fi
+            top.push(ix, h)
+        }
+        return SearchResult { hits: top.page(ix, o.offset, limit), total_matched: wn, unsupported: "" }
+    }
+
+    let has_upper = false
+    let has_sep = false
+    for i in 0..q.parts.len() {
+        let p: [u8] = q.parts[i]
+        for j in 0..p.len() {
+            if p[j] >= 128 { return empty_result("non-ASCII fuzzy text is not ported") }
+            if p[j] >= 'A' && p[j] <= 'Z' { has_upper = true }
+            if p[j] == '/' { has_sep = true }
+        }
+    }
+    let scoring = fff_scoring(has_upper)
+    let max_typos = std.num.clamp(q.parts[0].len() / 4, 2, 6)
+
+    let valid: Vec<u64> = []
+    for i in 0..q.parts.len() {
+        if q.parts[i].len() >= 2 { valid.push(i) }
+    }
+    if valid.len() == 0 { return empty_result("") }
+    let reverse_pair = valid.len() == 2 && q.parts[valid[1]].len() > q.parts[valid[0]].len()
+    let first: u64 = if reverse_pair { 1 } else { 0 }
+    let first_typos = if reverse_pair { std.num.min(max_typos, q.parts[valid[1]].len()) } else { max_typos }
+
+    let matches = match_range(ix, q.parts[valid[first]], first_typos, scoring, all, work, false, wn, o.threads)
+
+    if valid.len() > 1 {
+        let total_parts = valid.len().to_u32()
+        for vi in 0..valid.len() {
+            if vi == first { continue }
+            let part: [u8] = q.parts[valid[vi]]
+            let typos = if vi > 0 { std.num.min(max_typos, part.len()) } else { max_typos }
+            // match only the survivors of the previous round, addressed by position
+            let ids: Vec<u32> = Vec.with_capacity(matches.len())
+            for j in 0..matches.len() { ids.push(matches[j].index) }
+            let sub = match_range(ix, part, typos, scoring, false, ids, true, ids.len(), o.threads)
+            if sub.len() == 0 { return empty_result("") }
+            let next: Vec<Match> = Vec.with_capacity(sub.len())
+            for j in 0..sub.len() {
+                let sm = sub[j]
+                let prev = matches[sm.index.to_u64()]
+                let avg = (prev.score.to_u32() + sm.score.to_u32()) / total_parts
+                next.push(Match {
+                    index: prev.index,
+                    score: std.num.min(avg, 65535).to_u16(),
+                    end_col: if reverse_pair { sm.end_col } else { prev.end_col },
+                    exact: prev.exact && sm.exact,
+                })
+            }
+            matches = next
+        }
+    }
+
+    let check_filename = !has_sep && matches.len() <= 15000
+    let main: [u8] = q.parts[0]
+    let current: [u8] = o.current_file
+    let top = TopK.new(keep)
+    let workers = std.num.min(o.threads, std.tasks.Tasks.width())
+    if matches.len() >= PARALLEL_SCORING_MIN_MATCHES && workers > 1 {
+        let chunks = (matches.len() + SCORING_CHUNK_SIZE - 1) / SCORING_CHUNK_SIZE
+        let next = std.sync.Atomic.new(0u64)
+        let found: [Match] = matches
+        let tops: Vec<Vec<Hit>> = std.tasks.run_workers(workers) { _w =>
+            let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring)
+            let local = TopK.new(keep)
+            while true {
+                let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                if c >= chunks { break }
+                let lo = c * SCORING_CHUNK_SIZE
+                for j in lo..std.num.min(lo + SCORING_CHUNK_SIZE, found.len()) {
+                    local.push(ix, scorer.score(ix, found[j]))
+                }
+            }
+            TopK.into_items(move local)
+        }
+        for i in 0..tops.len() {
+            for j in 0..tops[i].len() { top.push(ix, tops[i][j]) }
+        }
+    } else {
+        let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring)
+        for j in 0..matches.len() {
+            top.push(ix, scorer.score(ix, matches[j]))
+        }
+    }
+    SearchResult { hits: top.page(ix, o.offset, limit), total_matched: matches.len(), unsupported: "" }
+}

@@ -1,0 +1,22 @@
+# Reference harness: the real fff-search crate behind the same line protocol as bfff.
+[package]
+name = "fffref"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The revision the port was written against and verified with.
+fff-search = { git = "https://github.com/dmtrKovalenko/fff", rev = "a43001f1c78fd4cbb2afcc38e3bd759988ff442a" }
+neo_frizbee = { version = "=0.13.3", default-features = false, features = ["match_end_col"] }
+mimalloc = { version = "0.1.47", optional = true }
+
+[features]
+# fff's shipped binaries (MCP server, Neovim plugin) use mimalloc; its own benches do not.
+mimalloc = ["dep:mimalloc"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[workspace]

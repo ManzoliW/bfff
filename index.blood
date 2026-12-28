@@ -1,0 +1,300 @@
+namespace bfff
+
+// File index: fff's FilePicker scan (crates/fff-core/src/file_picker.rs, walk/ripgrep.rs,
+// ignore.rs). Paths live in one byte arena, padded so the matcher can always load a
+// full 64-byte vector at any path offset.
+
+pub struct Index {
+    pub root: str
+    pub root_os: std.path.OsPath
+    pub git: bool
+    pub arena: Vec<u8>
+    pub start: Vec<u32>
+    pub len: Vec<u16>
+    pub fname: Vec<u16>
+    pub size: Vec<u64>
+    pub mtime: Vec<u64>
+    pub binary: Vec<bool>
+    /// File ids by modification time, newest first (ties in index order): grep's scan order.
+    pub by_mtime: Vec<u32>
+}
+
+/// Extensions fff treats as binary without opening the file (`is_binary_extension_str`).
+const BINARY_EXTS: [str; 148] = [
+    "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tiff", "tif", "avif", "heic", "heif",
+    "jxl", "jp2", "j2k", "psd", "icns", "cur", "cr2", "nef", "dng", "tga", "rgbe", "hdr", "exr",
+    "dds", "ktx", "ktx2", "pvr", "astc", "ai", "webarchive", "mhtml", "mp4", "avi", "mov", "wmv",
+    "mkv", "mp3", "wav", "flac", "ogg", "m4a", "aac", "webm", "flv", "mpg", "mpeg", "wma", "opus",
+    "pcm", "reapeaks", "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "zst", "lz4", "lzma", "cab",
+    "cpio", "jsonlz4", "deb", "rpm", "apk", "dmg", "msi", "iso", "nupkg", "whl", "egg", "appimage",
+    "flatpak", "crx", "pak", "exe", "dll", "so", "dylib", "o", "a", "lib", "bin", "elf", "pdf",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "db", "sqlite", "sqlite3", "mdb", "sqlite-wal",
+    "sqlite-shm", "sqlite3-wal", "sqlite3-shm", "db-wal", "db-shm", "ldb", "ttf", "otf", "woff",
+    "woff2", "eot", "class", "pyc", "pyo", "wasm", "dex", "jar", "war", "cmi", "cmt", "cmti",
+    "cmx", "nib", "swiftdeps", "swiftdeps~", "swiftdoc", "swiftmodule", "swiftsourceinfo", "npy",
+    "npz", "h5", "hdf5", "pt", "onnx", "safetensors", "tfrecord", "tflite", "gguf", "ggml",
+    "joblib", "glb", "blend", "blp", "dia", "bcmap", "pb", "parquet", "arrow", "suo",
+]
+
+/// Directories fff prunes when the root is not inside a git repository (`IGNORED_DIRS`, Linux).
+const IGNORED_DIRS: [str; 16] = [
+    "node_modules", "__pycache__", "venv", ".venv", "target/debug", "target/release",
+    "target/rust-analyzer", "target/criterion", "go/pkg/mod", ".cargo/registry",
+    ".rustup/toolchains", ".gradle/caches", ".m2/repository", ".npm/_cacache", ".pub-cache",
+    ".local/state",
+]
+
+pub const MAX_INDEXABLE_FILE_SIZE: u64 = 2097152
+pub const MAX_FILE_SIZE: u64 = 10485760
+
+pub fn Index.count(ix: Index) -> u64 { ix.start.len() }
+
+/// `Path::extension` semantics: the text after the last dot of the file name, unless that
+/// dot is the first byte.
+priv fn extension_of(name: [u8]) -> [u8] {
+    let n = name.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' {
+            if i == 0 { return name[0..0] }
+            return name[i + 1..n]
+        }
+    }
+    name[0..0]
+}
+
+priv fn ends_with_blp(name: [u8]) -> bool {
+    let n = name.len()
+    n > 4 && std.bytes.eq_ignore_ascii_case(name, n - 4, n, ".blp")
+}
+
+priv const STAT_CHUNK: u64 = 256
+
+@derive(Copy)
+priv struct FileStat {
+    at: u32
+    size: u64
+    mtime: u64
+    binary: bool
+}
+
+/// A run of walked files waiting for their stat; `base` is the walk position of the first.
+priv struct PathRun {
+    base: u64
+    paths: Vec<str>
+}
+
+priv struct WalkPart {
+    raw: Vec<u8>
+    rstart: Vec<u32>
+    rlen: Vec<u16>
+    rfname: Vec<u16>
+    stats: Vec<FileStat>
+}
+
+priv fn stat_run(exts: Set<str>, run: PathRun, mut out: Vec<FileStat>) needs { std.sys.Fs } {
+    for k in 0..run.paths.len() {
+        let st = std.sys.Fs.stat(run.paths[k]) catch { std.sys.IoError { .. } => continue }
+        let full: [u8] = run.paths[k]
+        let cut: u64 = match std.bytes.rfind_byte(full, '/') {
+            .Some(p) => p + 1,
+            .None => 0,
+        }
+        out.push(FileStat {
+            at: (run.base + k).to_u32(),
+            size: st.len,
+            mtime: if st.modified.ns > 0 { (st.modified.ns / 1_000_000_000).to_u64() } else { 0 },
+            binary: is_binary_path(exts, run.paths[k], full[cut..full.len()]),
+        })
+    }
+}
+
+priv fn walk_files(root: str, git: bool, ch: std.sync.Channel<PathRun>, exts: Set<str>, mut part: WalkPart) needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()])
+    // fff: `.hidden(backend.is_none())`: dotfiles are indexed only inside a git repository
+    opts.hidden = git
+    opts.enter_git = false
+    opts.gitignore = walk.GitIgnorePolicy.RepoOnly
+    opts.sorted = false
+    if !git {
+        for i in 0..IGNORED_DIRS.len() {
+            opts.excludes.push(walk.Glob.parse("**/${IGNORED_DIRS[i]}/"))
+        }
+    }
+    let w = walk.Walk.new(opts)
+    part.raw.reserve(1 << 20)
+    let pending: Vec<str> = Vec.with_capacity(STAT_CHUNK)
+    let base: u64 = 0
+    while w.next() is .Some(e) {
+        if !(e.kind is .File) { continue }
+        let rel: [u8] = e.rel
+        if rel.len() == 0 || rel.len() > 65535 { continue }
+        let foff: u64 = match std.bytes.rfind_byte(rel, '/') {
+            .Some(p) => p + 1,
+            .None => 0,
+        }
+        part.rstart.push(part.raw.len().to_u32())
+        part.rlen.push(rel.len().to_u16())
+        part.rfname.push(foff.to_u16())
+        part.raw.push_bytes(rel)
+        pending.push(e.path.clone())
+        if pending.len() == STAT_CHUNK {
+            let count = pending.len()
+            let full: Vec<str> = Vec.with_capacity(STAT_CHUNK)
+            let run = PathRun { base, paths: std.mem.replace(mut pending, full) }
+            match ch.send(move run) {
+                .Ok(_) => {}
+                // the channel is only closed by this worker, after the walk
+                .Err(.Full { item }) => stat_run(exts, item, mut part.stats),
+                .Err(.Closed { item }) => stat_run(exts, item, mut part.stats),
+            }
+            base += count
+        }
+    }
+    if pending.len() > 0 {
+        let run = PathRun { base, paths: pending }
+        match ch.send(move run) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => stat_run(exts, item, mut part.stats),
+                .Err(.Closed { item }) => stat_run(exts, item, mut part.stats),
+        }
+    }
+}
+
+priv fn is_binary_path(exts: Set<str>, full: str, name: [u8]) -> bool needs { std.sys.Fs } {
+    let ext = extension_of(name)
+    if ext.len() == 0 { return false }
+    let e = std.text.from_utf8_slice(ext) catch { std.Malformed { .. } => return false }
+    if !exts.contains(e) { return false }
+    if !ends_with_blp(name) { return true }
+    // `.blp` is both a text and a binary format: sniff the first 4 KiB for a NUL
+    let data = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => return false }
+    let lim = std.num.min(data.len(), 4096)
+    std.bytes.find_byte(data, 0, lim, 0) < lim
+}
+
+priv fn in_git_repo(root: str) -> bool needs { std.sys.Fs } {
+    let dir = root.clone()
+    while true {
+        let probe = std.path.join(dir, ".git")
+        let found = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
+        if found { return true }
+        let up = std.path.parent(dir) catch { NotFound { .. } => return false }
+        if up.len() == 0 || up == dir { return false }
+        dir = up
+    }
+    false
+}
+
+pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    // a missing or unreadable root is an error, not an empty index
+    let root_stat = std.sys.Fs.stat(root)?
+    if !(root_stat.kind is .Dir) {
+        fail std.sys.IoError { path: root.clone(), kind: std.sys.IoKind.Invalid }
+    }
+    let git = in_git_repo(root)
+    let exts: Set<str> = Set.new()
+    for i in 0..BINARY_EXTS.len() {
+        exts.insert(BINARY_EXTS[i].clone())
+    }
+    // One stat per file costs more than the walk itself, so the two overlap: worker 0 walks
+    // and hands out runs of paths, the rest of the pool stats them as they arrive, and
+    // worker 0 joins in once the walk is done.
+    let ch: std.sync.Channel<PathRun> = std.sync.Channel.unbounded()
+    let workers = std.tasks.Tasks.width()
+    let outs: Vec<WalkPart> = std.tasks.run_workers(workers) { w =>
+        let part = WalkPart { raw: [], rstart: [], rlen: [], rfname: [], stats: [] }
+        if w == 0 {
+            walk_files(root, git, ch, exts, mut part)
+            ch.close()
+        }
+        while true {
+            let run = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+            stat_run(exts, run, mut part.stats)
+        }
+        part
+    }
+    ch.release()
+    let raw: [u8] = outs[0].raw
+    let rstart: [u32] = outs[0].rstart
+    let rlen: [u16] = outs[0].rlen
+    let rfname: [u16] = outs[0].rfname
+    let found = rstart.len()
+    // files that vanished between the walk and the stat keep `seen == false` and are dropped
+    let seen: Vec<bool> = Vec.filled(found, false)
+    let rsize: Vec<u64> = Vec.filled(found, 0u64)
+    let rmtime: Vec<u64> = Vec.filled(found, 0u64)
+    let rbin: Vec<bool> = Vec.filled(found, false)
+    let n: u64 = 0
+    for p in 0..outs.len() {
+        for j in 0..outs[p].stats.len() {
+            let f = outs[p].stats[j]
+            let i = f.at.to_u64()
+            seen[i] = true
+            rsize[i] = f.size
+            rmtime[i] = f.mtime
+            rbin[i] = f.binary
+            n += 1
+        }
+    }
+    // fff sorts by (directory part, file name), bytewise
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..found {
+        if seen[i] { order.push(i.to_u32()) }
+    }
+    order.sort_unstable_by { a, b =>
+        let ia = a.to_u64()
+        let ib = b.to_u64()
+        let sa = rstart[ia].to_u64()
+        let sb = rstart[ib].to_u64()
+        let fa = rfname[ia].to_u64()
+        let fb = rfname[ib].to_u64()
+        let c = std.bytes.cmp(raw[sa..sa + fa], raw[sb..sb + fb])
+        if c is .Equal {
+            std.bytes.cmp(raw[sa + fa..sa + rlen[ia].to_u64()], raw[sb + fb..sb + rlen[ib].to_u64()])
+        } else {
+            c
+        }
+    }
+    let ix = Index {
+        root: root.clone(),
+        root_os: std.path.OsPath.from_str(root),
+        git,
+        arena: Vec.with_capacity(raw.len() + ARENA_PAD),
+        start: Vec.with_capacity(n),
+        len: Vec.with_capacity(n),
+        fname: Vec.with_capacity(n),
+        size: Vec.with_capacity(n),
+        mtime: Vec.with_capacity(n),
+        binary: Vec.with_capacity(n),
+        by_mtime: Vec.with_capacity(n),
+    }
+    // fff keeps indexable files first (text, non-empty, at most MAX_INDEXABLE_FILE_SIZE),
+    // then the rest, each group in sorted order
+    for pass in 0..2 {
+        for k in 0..n {
+            let i = order[k].to_u64()
+            let indexable = !rbin[i] && rsize[i] > 0 && rsize[i] <= MAX_INDEXABLE_FILE_SIZE
+            if indexable != (pass == 0) { continue }
+            let s = rstart[i].to_u64()
+            let l = rlen[i].to_u64()
+            ix.start.push(ix.arena.len().to_u32())
+            ix.len.push(rlen[i])
+            ix.fname.push(rfname[i])
+            ix.size.push(rsize[i])
+            ix.mtime.push(rmtime[i])
+            ix.binary.push(rbin[i])
+            ix.arena.push_bytes(raw[s..s + l])
+        }
+    }
+    for i in 0..ARENA_PAD { ix.arena.push(0) }
+    for i in 0..n { ix.by_mtime.push(i.to_u32()) }
+    let mt: [u64] = ix.mtime
+    ix.by_mtime.sort_unstable_by { a, b =>
+        let ma = mt[a.to_u64()]
+        let mb = mt[b.to_u64()]
+        if ma != mb { mb.cmp(ma) } else { a.cmp(b) }
+    }
+    ix
+}

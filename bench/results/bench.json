@@ -1,0 +1,1022 @@
+{
+ "vscode": {
+  "dir": "corpus/vscode",
+  "current": "",
+  "sets": [
+   [
+    "fuzzy",
+    1,
+    "no current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 93636,
+      "blood_ns": 31268
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 2264687,
+      "blood_ns": 1715634
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "13035"
+      ],
+      "rust_ns": 5449586,
+      "blood_ns": 5277700
+     },
+     {
+      "label": "path",
+      "query": "src/vs/workbench",
+      "counts": [
+       "13729"
+      ],
+      "rust_ns": 10179278,
+      "blood_ns": 9164954
+     },
+     {
+      "label": "multipart",
+      "query": "workbench editor",
+      "counts": [
+       "7703"
+      ],
+      "rust_ns": 4720475,
+      "blood_ns": 4456249
+     },
+     {
+      "label": "extension",
+      "query": "*.ts",
+      "counts": [
+       "15711"
+      ],
+      "rust_ns": 1297772,
+      "blood_ns": 173971
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "14782"
+      ],
+      "rust_ns": 5476308,
+      "blood_ns": 5237991
+     },
+     {
+      "label": "mixed case",
+      "query": "EditorService",
+      "counts": [
+       "3155"
+      ],
+      "rust_ns": 4213092,
+      "blood_ns": 3913277
+     },
+     {
+      "label": "long path",
+      "query": "src/vs/workbench/contrib/chat",
+      "counts": [
+       "7273"
+      ],
+      "rust_ns": 15125029,
+      "blood_ns": 15516918
+     }
+    ]
+   ],
+   [
+    "fuzzy",
+    1,
+    "with current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 94947,
+      "blood_ns": 31306
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 2430217,
+      "blood_ns": 1712062
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "13035"
+      ],
+      "rust_ns": 5550452,
+      "blood_ns": 5267505
+     },
+     {
+      "label": "path",
+      "query": "src/vs/workbench",
+      "counts": [
+       "13729"
+      ],
+      "rust_ns": 10254918,
+      "blood_ns": 9003855
+     },
+     {
+      "label": "multipart",
+      "query": "workbench editor",
+      "counts": [
+       "7703"
+      ],
+      "rust_ns": 4798962,
+      "blood_ns": 4434060
+     },
+     {
+      "label": "extension",
+      "query": "*.ts",
+      "counts": [
+       "15711"
+      ],
+      "rust_ns": 1293084,
+      "blood_ns": 174570
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "14782"
+      ],
+      "rust_ns": 5602121,
+      "blood_ns": 5216059
+     },
+     {
+      "label": "mixed case",
+      "query": "EditorService",
+      "counts": [
+       "3155"
+      ],
+      "rust_ns": 4230932,
+      "blood_ns": 3903574
+     },
+     {
+      "label": "long path",
+      "query": "src/vs/workbench/contrib/chat",
+      "counts": [
+       "7273"
+      ],
+      "rust_ns": 15012594,
+      "blood_ns": 15470176
+     }
+    ]
+   ],
+   [
+    "grep",
+    1,
+    "first page (limit 50)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "51",
+       "6",
+       "122",
+       "20754"
+      ],
+      "rust_ns": 313743,
+      "blood_ns": 140329
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "80",
+       "8",
+       "117",
+       "20754"
+      ],
+      "rust_ns": 361014,
+      "blood_ns": 166218
+     },
+     {
+      "label": "no match",
+      "query": "FFF_BENCH_absent_f891c75d",
+      "counts": [
+       "0",
+       "0",
+       "20754",
+       "20754"
+      ],
+      "rust_ns": 58179837,
+      "blood_ns": 61831263
+     }
+    ]
+   ],
+   [
+    "grep",
+    1,
+    "all matches (no page limit)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "6823",
+       "798",
+       "20754",
+       "20754"
+      ],
+      "rust_ns": 65134032,
+      "blood_ns": 67056367
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "11891",
+       "1014",
+       "20754",
+       "20754"
+      ],
+      "rust_ns": 77441170,
+      "blood_ns": 77596694
+     }
+    ]
+   ],
+   [
+    "fuzzy",
+    2,
+    "no current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 95580,
+      "blood_ns": 31518
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 1272737,
+      "blood_ns": 963323
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "13035"
+      ],
+      "rust_ns": 3067513,
+      "blood_ns": 2902833
+     },
+     {
+      "label": "path",
+      "query": "src/vs/workbench",
+      "counts": [
+       "13729"
+      ],
+      "rust_ns": 5377913,
+      "blood_ns": 4802787
+     },
+     {
+      "label": "multipart",
+      "query": "workbench editor",
+      "counts": [
+       "7703"
+      ],
+      "rust_ns": 2877719,
+      "blood_ns": 2506326
+     },
+     {
+      "label": "extension",
+      "query": "*.ts",
+      "counts": [
+       "15711"
+      ],
+      "rust_ns": 952528,
+      "blood_ns": 175778
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "14782"
+      ],
+      "rust_ns": 2956483,
+      "blood_ns": 2785650
+     },
+     {
+      "label": "mixed case",
+      "query": "EditorService",
+      "counts": [
+       "3155"
+      ],
+      "rust_ns": 2305190,
+      "blood_ns": 2071147
+     },
+     {
+      "label": "long path",
+      "query": "src/vs/workbench/contrib/chat",
+      "counts": [
+       "7273"
+      ],
+      "rust_ns": 7825852,
+      "blood_ns": 8001007
+     }
+    ]
+   ],
+   [
+    "fuzzy",
+    2,
+    "with current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 96958,
+      "blood_ns": 31318
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "21110"
+      ],
+      "rust_ns": 1385638,
+      "blood_ns": 960589
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "13035"
+      ],
+      "rust_ns": 3147023,
+      "blood_ns": 2895189
+     },
+     {
+      "label": "path",
+      "query": "src/vs/workbench",
+      "counts": [
+       "13729"
+      ],
+      "rust_ns": 5442546,
+      "blood_ns": 4789907
+     },
+     {
+      "label": "multipart",
+      "query": "workbench editor",
+      "counts": [
+       "7703"
+      ],
+      "rust_ns": 2948056,
+      "blood_ns": 2506455
+     },
+     {
+      "label": "extension",
+      "query": "*.ts",
+      "counts": [
+       "15711"
+      ],
+      "rust_ns": 960574,
+      "blood_ns": 174987
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "14782"
+      ],
+      "rust_ns": 3001756,
+      "blood_ns": 2787616
+     },
+     {
+      "label": "mixed case",
+      "query": "EditorService",
+      "counts": [
+       "3155"
+      ],
+      "rust_ns": 2367937,
+      "blood_ns": 2073539
+     },
+     {
+      "label": "long path",
+      "query": "src/vs/workbench/contrib/chat",
+      "counts": [
+       "7273"
+      ],
+      "rust_ns": 7876260,
+      "blood_ns": 7980410
+     }
+    ]
+   ],
+   [
+    "grep",
+    2,
+    "first page (limit 50)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "51",
+       "6",
+       "122",
+       "20754"
+      ],
+      "rust_ns": 435425,
+      "blood_ns": 277440
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "80",
+       "8",
+       "117",
+       "20754"
+      ],
+      "rust_ns": 322745,
+      "blood_ns": 169925
+     },
+     {
+      "label": "no match",
+      "query": "FFF_BENCH_absent_f891c75d",
+      "counts": [
+       "0",
+       "0",
+       "20754",
+       "20754"
+      ],
+      "rust_ns": 33642115,
+      "blood_ns": 37378523
+     }
+    ]
+   ],
+   [
+    "grep",
+    2,
+    "all matches (no page limit)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "6823",
+       "798",
+       "20754",
+       "20754"
+      ],
+      "rust_ns": 36507061,
+      "blood_ns": 38171667
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "11891",
+       "1014",
+       "20754",
+       "20754"
+      ],
+      "rust_ns": 42980958,
+      "blood_ns": 44881585
+     }
+    ]
+   ]
+  ],
+  "index": {
+   "rust": 61988496,
+   "blood": 45926064
+  }
+ },
+ "linux": {
+  "dir": "corpus/linux",
+  "current": "",
+  "sets": [
+   [
+    "fuzzy",
+    1,
+    "no current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 246514,
+      "blood_ns": 132994
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 8285693,
+      "blood_ns": 6382780
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "5947"
+      ],
+      "rust_ns": 5826946,
+      "blood_ns": 5309782
+     },
+     {
+      "label": "path",
+      "query": "drivers/net",
+      "counts": [
+       "40912"
+      ],
+      "rust_ns": 13349525,
+      "blood_ns": 12977926
+     },
+     {
+      "label": "multipart",
+      "query": "drivers ethernet",
+      "counts": [
+       "20110"
+      ],
+      "rust_ns": 12086442,
+      "blood_ns": 11273947
+     },
+     {
+      "label": "extension",
+      "query": "*.c",
+      "counts": [
+       "38164"
+      ],
+      "rust_ns": 3745310,
+      "blood_ns": 833804
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "13011"
+      ],
+      "rust_ns": 7148111,
+      "blood_ns": 6540580
+     },
+     {
+      "label": "mixed case",
+      "query": "Makefile",
+      "counts": [
+       "4735"
+      ],
+      "rust_ns": 3590705,
+      "blood_ns": 3018809
+     },
+     {
+      "label": "long path",
+      "query": "drivers/net/ethernet/intel",
+      "counts": [
+       "4737"
+      ],
+      "rust_ns": 27753479,
+      "blood_ns": 24935442
+     }
+    ]
+   ],
+   [
+    "fuzzy",
+    1,
+    "with current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 233314,
+      "blood_ns": 132928
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 8684808,
+      "blood_ns": 6374439
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "5947"
+      ],
+      "rust_ns": 5826196,
+      "blood_ns": 5341318
+     },
+     {
+      "label": "path",
+      "query": "drivers/net",
+      "counts": [
+       "40912"
+      ],
+      "rust_ns": 13456293,
+      "blood_ns": 12940579
+     },
+     {
+      "label": "multipart",
+      "query": "drivers ethernet",
+      "counts": [
+       "20110"
+      ],
+      "rust_ns": 12038543,
+      "blood_ns": 11246549
+     },
+     {
+      "label": "extension",
+      "query": "*.c",
+      "counts": [
+       "38164"
+      ],
+      "rust_ns": 3719541,
+      "blood_ns": 827787
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "13011"
+      ],
+      "rust_ns": 7168791,
+      "blood_ns": 6525204
+     },
+     {
+      "label": "mixed case",
+      "query": "Makefile",
+      "counts": [
+       "4735"
+      ],
+      "rust_ns": 3661171,
+      "blood_ns": 3020440
+     },
+     {
+      "label": "long path",
+      "query": "drivers/net/ethernet/intel",
+      "counts": [
+       "4737"
+      ],
+      "rust_ns": 27916506,
+      "blood_ns": 24951227
+     }
+    ]
+   ],
+   [
+    "grep",
+    1,
+    "first page (limit 50)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "50",
+       "23",
+       "1839",
+       "97729"
+      ],
+      "rust_ns": 2913968,
+      "blood_ns": 2206982
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "50",
+       "16",
+       "872",
+       "97729"
+      ],
+      "rust_ns": 1977892,
+      "blood_ns": 1206103
+     },
+     {
+      "label": "no match",
+      "query": "FFF_BENCH_absent_f891c75d",
+      "counts": [
+       "0",
+       "0",
+       "97729",
+       "97729"
+      ],
+      "rust_ns": 360668479,
+      "blood_ns": 381259533
+     }
+    ]
+   ],
+   [
+    "grep",
+    1,
+    "all matches (no page limit)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "8559",
+       "3999",
+       "97729",
+       "97729"
+      ],
+      "rust_ns": 364295637,
+      "blood_ns": 386502396
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "90308",
+       "15742",
+       "97729",
+       "97729"
+      ],
+      "rust_ns": 466613109,
+      "blood_ns": 452998635
+     }
+    ]
+   ],
+   [
+    "fuzzy",
+    2,
+    "no current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 181856,
+      "blood_ns": 133083
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 4390588,
+      "blood_ns": 3429092
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "5947"
+      ],
+      "rust_ns": 3259995,
+      "blood_ns": 2953710
+     },
+     {
+      "label": "path",
+      "query": "drivers/net",
+      "counts": [
+       "40912"
+      ],
+      "rust_ns": 6887778,
+      "blood_ns": 6664685
+     },
+     {
+      "label": "multipart",
+      "query": "drivers ethernet",
+      "counts": [
+       "20110"
+      ],
+      "rust_ns": 6357726,
+      "blood_ns": 5924801
+     },
+     {
+      "label": "extension",
+      "query": "*.c",
+      "counts": [
+       "38164"
+      ],
+      "rust_ns": 2908922,
+      "blood_ns": 819928
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "13011"
+      ],
+      "rust_ns": 3881617,
+      "blood_ns": 3495157
+     },
+     {
+      "label": "mixed case",
+      "query": "Makefile",
+      "counts": [
+       "4735"
+      ],
+      "rust_ns": 2100553,
+      "blood_ns": 1644596
+     },
+     {
+      "label": "long path",
+      "query": "drivers/net/ethernet/intel",
+      "counts": [
+       "4737"
+      ],
+      "rust_ns": 14375547,
+      "blood_ns": 12804421
+     }
+    ]
+   ],
+   [
+    "fuzzy",
+    2,
+    "with current file",
+    [
+     {
+      "label": "empty",
+      "query": "",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 166430,
+      "blood_ns": 133229
+     },
+     {
+      "label": "short",
+      "query": "mo",
+      "counts": [
+       "97787"
+      ],
+      "rust_ns": 4549506,
+      "blood_ns": 3446143
+     },
+     {
+      "label": "filename",
+      "query": "controller",
+      "counts": [
+       "5947"
+      ],
+      "rust_ns": 3301100,
+      "blood_ns": 2932239
+     },
+     {
+      "label": "path",
+      "query": "drivers/net",
+      "counts": [
+       "40912"
+      ],
+      "rust_ns": 6929057,
+      "blood_ns": 6675333
+     },
+     {
+      "label": "multipart",
+      "query": "drivers ethernet",
+      "counts": [
+       "20110"
+      ],
+      "rust_ns": 6467564,
+      "blood_ns": 5943828
+     },
+     {
+      "label": "extension",
+      "query": "*.c",
+      "counts": [
+       "38164"
+      ],
+      "rust_ns": 3101346,
+      "blood_ns": 828897
+     },
+     {
+      "label": "typo",
+      "query": "contrller",
+      "counts": [
+       "13011"
+      ],
+      "rust_ns": 3963091,
+      "blood_ns": 3495113
+     },
+     {
+      "label": "mixed case",
+      "query": "Makefile",
+      "counts": [
+       "4735"
+      ],
+      "rust_ns": 2189468,
+      "blood_ns": 1654787
+     },
+     {
+      "label": "long path",
+      "query": "drivers/net/ethernet/intel",
+      "counts": [
+       "4737"
+      ],
+      "rust_ns": 14400153,
+      "blood_ns": 12811630
+     }
+    ]
+   ],
+   [
+    "grep",
+    2,
+    "first page (limit 50)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "50",
+       "23",
+       "1839",
+       "97729"
+      ],
+      "rust_ns": 2266772,
+      "blood_ns": 1876587
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "50",
+       "16",
+       "872",
+       "97729"
+      ],
+      "rust_ns": 1682514,
+      "blood_ns": 1097453
+     },
+     {
+      "label": "no match",
+      "query": "FFF_BENCH_absent_f891c75d",
+      "counts": [
+       "0",
+       "0",
+       "97729",
+       "97729"
+      ],
+      "rust_ns": 230899098,
+      "blood_ns": 229351077
+     }
+    ]
+   ],
+   [
+    "grep",
+    2,
+    "all matches (no page limit)",
+    [
+     {
+      "label": "case-sensitive",
+      "query": "Controller",
+      "counts": [
+       "8559",
+       "3999",
+       "97729",
+       "97729"
+      ],
+      "rust_ns": 245089919,
+      "blood_ns": 242744317
+     },
+     {
+      "label": "case-insensitive",
+      "query": "controller",
+      "counts": [
+       "90308",
+       "15742",
+       "97729",
+       "97729"
+      ],
+      "rust_ns": 322667379,
+      "blood_ns": 277970262
+     }
+    ]
+   ]
+  ],
+  "index": {
+   "rust": 218595166,
+   "blood": 122581047
+  }
+ }
+}

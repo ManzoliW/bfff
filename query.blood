@@ -1,0 +1,356 @@
+namespace bfff
+
+// Port of crates/fff-query-parser (parser.rs, location.rs, glob_detect.rs) for the two
+// configs the port uses: file search (`FileSearchConfig`) and grep (`GrepConfig`).
+
+@derive(Copy, Eq)
+pub enum ConstraintKind {
+    Extension
+    Glob
+    PathSegment
+    Text
+    FileType
+    GitStatus
+}
+
+pub struct Constraint {
+    pub kind: ConstraintKind
+    pub text: str
+    pub negate: bool
+}
+
+/// `parts` is empty for `FuzzyQuery::Empty`; `is_parts` tells `Text` (one part) from `Parts`.
+pub struct Query {
+    pub raw: str
+    pub parts: Vec<str>
+    pub is_parts: bool
+    pub constraints: Vec<Constraint>
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+priv fn has_wildcards(t: [u8]) -> bool {
+    for i in 0..t.len() {
+        let c = t[i]
+        if c == '*' || c == '?' || c == '[' || c == '{' { return true }
+    }
+    false
+}
+
+priv fn contains_byte(t: [u8], b: u8) -> bool {
+    std.bytes.find_byte(t, 0, t.len(), b) < t.len()
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_glob_pattern(t: [u8], grep: bool) -> bool {
+    if !has_wildcards(t) { return false }
+    if !grep { return true }
+    if contains_byte(t, '/') { return true }
+    let open = std.bytes.find_byte(t, 0, t.len(), '{')
+    if open < t.len() {
+        let close = match std.bytes.rfind_byte(t, '}') {
+            .Some(p) => p,
+            .None => return false,
+        }
+        if open < close {
+            let comma = false
+            let alpha = false
+            for i in (open + 1)..close {
+                if t[i] == ',' { comma = true }
+                if is_ascii_alpha(t[i]) { alpha = true }
+            }
+            if comma && alpha { return true }
+        }
+    }
+    false
+}
+
+priv fn mk(kind: ConstraintKind, text: [u8]) -> Option<Constraint> {
+    let s = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => return .None }
+    .Some(Constraint { kind, text: s, negate: false })
+}
+
+priv fn trim_slashes(t: [u8], leading: bool) -> [u8] {
+    let a: u64 = 0
+    let b = t.len()
+    if leading {
+        while a < b && t[a] == '/' { a += 1 }
+    }
+    while b > a && t[b - 1] == '/' { b -= 1 }
+    t[a..b]
+}
+
+priv fn starts_with_bytes(t: [u8], p: [u8]) -> bool {
+    if t.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if t[i] != p[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && starts_with_bytes(a, b)
+}
+
+/// `"modified".starts_with(value)` and friends, in fff's order.
+priv fn parse_git_status(value: [u8]) -> Option<Constraint> {
+    if bytes_eq(value, "*") { return .None }
+    if starts_with_bytes("modified", value) { return mk(.GitStatus, "modified") }
+    if starts_with_bytes("untracked", value) { return mk(.GitStatus, "untracked") }
+    if starts_with_bytes("staged", value) { return mk(.GitStatus, "staged") }
+    if starts_with_bytes("clean", value) { return mk(.GitStatus, "clean") }
+    .None
+}
+
+priv fn parse_plain_token(t: [u8], grep: bool) -> Option<Constraint> {
+    if is_glob_pattern(t, grep) { return mk(.Glob, t) }
+    let colon = std.bytes.find_byte(t, 0, t.len(), ':')
+    if colon < t.len() {
+        let key = t[0..colon]
+        let value = t[colon + 1..t.len()]
+        if bytes_eq(key, "type") { return mk(.FileType, value) }
+        if !grep && (bytes_eq(key, "status") || bytes_eq(key, "st") || bytes_eq(key, "g") || bytes_eq(key, "git")) {
+            return parse_git_status(value)
+        }
+    }
+    .None
+}
+
+priv fn parse_star_token(t: [u8], grep: bool) -> Option<Constraint> {
+    if t.len() > 2 && t[1] == '.' && !has_wildcards(t[2..t.len()]) {
+        return mk(.Extension, t[2..t.len()])
+    }
+    if is_glob_pattern(t, grep) { return mk(.Glob, t) }
+    .None
+}
+
+priv fn parse_token_without_negation(t: [u8], grep: bool) -> Option<Constraint> {
+    if t.len() == 0 { return .None }
+    if t[0] == '\\' && t.len() > 1 { return .None }
+    if t[0] == '*' { return parse_star_token(t, grep) }
+    if t[0] == '/' {
+        if t.len() > 1 {
+            let seg = trim_slashes(t, true)
+            if seg.len() > 0 { return mk(.PathSegment, seg) }
+        }
+        return .None
+    }
+    if t[t.len() - 1] == '/' {
+        if t.len() > 1 {
+            let seg = trim_slashes(t, false)
+            if seg.len() > 0 { return mk(.PathSegment, seg) }
+        }
+        return .None
+    }
+    parse_plain_token(t, grep)
+}
+
+priv fn has_alphanumeric(t: [u8]) -> bool {
+    for i in 0..t.len() {
+        let c = t[i]
+        if is_ascii_alpha(c) || (c >= '0' && c <= '9') || c >= 128 { return true }
+    }
+    false
+}
+
+priv fn parse_token(t: [u8], grep: bool) -> Option<Constraint> {
+    if t.len() == 0 { return .None }
+    if t[0] == '\\' && t.len() > 1 { return .None }
+    if t[0] == '*' {
+        if bytes_eq(t, "*") || bytes_eq(t, "*.") { return .None }
+        return parse_star_token(t, grep)
+    }
+    if t[0] == '!' {
+        if t.len() <= 1 { return .None }
+        let inner = t[1..t.len()]
+        let c = parse_token_without_negation(inner, grep)
+        if c is .Some(found) {
+            return .Some(Constraint { kind: found.kind, text: found.text.clone(), negate: true })
+        }
+        if inner.len() < 3 || !has_alphanumeric(inner) { return .None }
+        let s = std.text.from_utf8_slice(inner) catch { std.Malformed { .. } => return .None }
+        return .Some(Constraint { kind: .Text, text: s, negate: true })
+    }
+    parse_token_without_negation(t, grep)
+}
+
+// --- location suffixes (location.rs): only the text before the location matters here ---
+
+priv fn parse_i32(t: [u8]) -> bool {
+    let i: u64 = 0
+    let neg = false
+    if t.len() > 0 && (t[0] == '+' || t[0] == '-') {
+        neg = t[0] == '-'
+        i = 1
+    }
+    if i >= t.len() { return false }
+    let v: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c < '0' || c > '9' { return false }
+        v = v * 10 + (c - '0').to_u64()
+        if v > 2147483648 { return false }
+        i += 1
+    }
+    neg || v <= 2147483647
+}
+
+/// `parse_number_pair`: exactly two `i32`s around one `sep`.
+priv fn number_pair(t: [u8], sep: u8) -> bool {
+    let at = std.bytes.find_byte(t, 0, t.len(), sep)
+    if at >= t.len() { return false }
+    let rest = t[at + 1..t.len()]
+    if contains_byte(rest, sep) { return false }
+    parse_i32(t[0..at]) && parse_i32(rest)
+}
+
+priv fn column_range(loc: [u8]) -> bool {
+    let dash = std.bytes.find_byte(loc, 0, loc.len(), '-')
+    if dash >= loc.len() { return false }
+    let a = loc[0..dash]
+    let b = loc[dash + 1..loc.len()]
+    if contains_byte(a, ':') && contains_byte(b, ':') {
+        return number_pair(a, ':') && number_pair(b, ':')
+    }
+    if contains_byte(a, ':') {
+        let c = std.bytes.find_byte(a, 0, a.len(), ':')
+        return parse_i32(a[0..c]) && parse_i32(a[c + 1..a.len()]) && parse_i32(b)
+    }
+    number_pair(loc, '-')
+}
+
+priv fn column_position(loc: [u8]) -> bool {
+    let c = std.bytes.find_byte(loc, 0, loc.len(), ':')
+    if c >= loc.len() { return false }
+    parse_i32(loc[0..c]) && parse_i32(loc[c + 1..loc.len()])
+}
+
+/// The length of the path part when `q` ends in a location (`file:12`, `file(3,4)`, ...).
+priv fn location_path_len(q0: [u8]) -> Option<u64> {
+    let end = q0.len()
+    while end > 0 && (q0[end - 1] == ':' || q0[end - 1] == '-' || q0[end - 1] == '(') { end -= 1 }
+    let q = q0[0..end]
+    let from: u64 = 0
+    while from < q.len() {
+        let at = std.bytes.find_byte(q, from, q.len(), ':')
+        if at >= q.len() { break }
+        let loc = q[at + 1..q.len()]
+        if column_range(loc) || column_position(loc) || parse_i32(loc) { return .Some(at) }
+        from = at + 1
+    }
+    if q.len() > 0 && q[q.len() - 1] == ')' {
+        if std.bytes.rfind_byte(q, '(') is .Some(open) {
+            let e = q.len()
+            while e > open + 1 && q[e - 1] == ')' { e -= 1 }
+            let loc = q[open + 1..e]
+            if parse_i32(loc) || number_pair(loc, ',') { return .Some(open) }
+        }
+    }
+    .None
+}
+
+priv fn owned(t: [u8]) -> str {
+    std.text.from_utf8_lossy(t)
+}
+
+pub fn Query.parse(raw: str, grep: bool) -> Query {
+    let all: [u8] = raw
+    let a: u64 = 0
+    let b = all.len()
+    while a < b && is_space(all[a]) { a += 1 }
+    while b > a && is_space(all[b - 1]) { b -= 1 }
+    let q = all[a..b]
+    let out = Query { raw: raw.clone(), parts: [], is_parts: false, constraints: [] }
+    let spaces = false
+    for i in 0..q.len() {
+        if is_space(q[i]) { spaces = true }
+    }
+    if !spaces {
+        if parse_token(q, grep) is .Some(c) {
+            let path_seg = c.kind is .PathSegment && !c.negate
+            // a lone path segment is fuzzy text (`treat_lone_path_as_text`)
+            if !path_seg {
+                out.constraints.push(Constraint { kind: c.kind, text: c.text.clone(), negate: c.negate })
+                return out
+            }
+        }
+        if !grep {
+            if location_path_len(q) is .Some(n) {
+                out.parts.push(owned(q[0..n]))
+                return out
+            }
+        }
+        if q.len() > 0 { out.parts.push(owned(q)) }
+        return out
+    }
+    let at: u64 = 0
+    while at < q.len() {
+        while at < q.len() && is_space(q[at]) { at += 1 }
+        if at >= q.len() { break }
+        let e = at
+        while e < q.len() && !is_space(q[e]) { e += 1 }
+        let tok = q[at..e]
+        if parse_token(tok, grep) is .Some(c) {
+            out.constraints.push(Constraint { kind: c.kind, text: c.text.clone(), negate: c.negate })
+        } else {
+            out.parts.push(owned(tok))
+        }
+        at = e
+    }
+    if !grep && out.parts.len() > 0 {
+        let last = out.parts.len() - 1
+        let lp: [u8] = out.parts[last]
+        if location_path_len(lp) is .Some(n) {
+            let cut = owned(lp[0..n])
+            out.parts[last] = cut
+        }
+    }
+    if out.parts.len() == 1 {
+        if out.parts[0].len() == 0 { out.parts.clear() }
+    } else if out.parts.len() > 1 {
+        let all_empty = true
+        for i in 0..out.parts.len() {
+            if out.parts[i].len() > 0 { all_empty = false }
+        }
+        if all_empty { out.parts.clear() } else { out.is_parts = true }
+    }
+    out
+}
+
+priv fn strip_leading_backslash(t: [u8]) -> [u8] {
+    if t.len() > 1 && t[0] == '\\' && (t[1] == '*' || t[1] == '/' || t[1] == '!') {
+        return t[1..t.len()]
+    }
+    t
+}
+
+/// `extract_grep_text`: the literal the grep modes search for.
+pub fn Query.grep_text(q: Query) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if q.parts.len() > 0 {
+        for i in 0..q.parts.len() {
+            if i > 0 { out.push(' ') }
+            out.push_bytes(strip_leading_backslash(q.parts[i]))
+        }
+        return out
+    }
+    let all: [u8] = q.raw
+    let a: u64 = 0
+    let b = all.len()
+    while a < b && is_space(all[a]) { a += 1 }
+    while b > a && is_space(all[b - 1]) { b -= 1 }
+    let t = all[a..b]
+    if t.len() > 1 && t[0] == '\\' {
+        let suffix = owned(t[1..t.len()])
+        let inner = Query.parse(suffix, true)
+        if inner.constraints.len() > 0 {
+            out.push_bytes(t[1..t.len()])
+            return out
+        }
+    }
+    out.push_bytes(t)
+    out
+}
