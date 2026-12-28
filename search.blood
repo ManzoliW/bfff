@@ -605,7 +605,9 @@ priv struct Pool {
 priv struct ScanJob {
     scanner: Scanner
     batch: bool
-    queued: [u64; 8]
+    /// The next free slot of each class, whose slots start at `class * BATCH`. A slot and not a
+    /// count: Clang 18 miscompiles `class * BATCH + count[class]`.
+    next: [u64; 5]
     at: [u32; 64]
     len: [u32; 64]
     /// Position in the pool.
@@ -615,7 +617,7 @@ priv struct ScanJob {
 
 priv fn ScanJob.new(needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> ScanJob {
     let scanner = Scanner.new(needle, typos, scoring, lanes)
-    ScanJob { batch: scanner.can_batch(), scanner, queued: [0; 8], at: [0; 64], len: [0; 64], pos: [0; 64], out: Matches { cands: [], parts: [] } }
+    ScanJob { batch: scanner.can_batch(), scanner, next: [0, BATCH, 2 * BATCH, 3 * BATCH, 4 * BATCH], at: [0; 64], len: [0; 64], pos: [0; 64], out: Matches { cands: [], parts: [] } }
 }
 
 @inline(always)
@@ -643,19 +645,19 @@ priv fn ScanJob.span(mut j: ScanJob, ix: Index, pool: Pool, lo: u64, hi: u64) {
         }
         let class = (len - 1) / 32
         if class > 4 { class = 4 }
-        let slot = class * BATCH + j.queued[class]
+        let slot = j.next[class]
         j.at[slot] = ix.start[fi]
         j.len[slot] = len.to_u32()
         j.pos[slot] = k.to_u32()
-        j.queued[class] += 1
-        if j.queued[class] == BATCH { j.flush(ix, pool, class) }
+        j.next[class] = slot + 1
+        if (slot + 1) % BATCH == 0 { j.flush(ix, pool, class) }
     }
 }
 
 priv fn ScanJob.flush(mut j: ScanJob, ix: Index, pool: Pool, class: u64) {
     let from = class * BATCH
-    let count = j.queued[class]
-    j.queued[class] = 0
+    let count = j.next[class] - from
+    j.next[class] = from
     if count == BATCH {
         j.scanner.scan_batch(ix.arena, j.at[from..from + BATCH], j.len[from..from + BATCH], class + 1)
         for l in 0..BATCH { j.emit(pool, j.pos[from + l].to_u64(), j.scanner.batch_bound(l), j.scanner.batch_cuts(l), j.scanner.batch_is_prefix(l)) }
