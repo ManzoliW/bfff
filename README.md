@@ -4,7 +4,7 @@
   <i>The search core of <a href="https://github.com/dmtrKovalenko/fff">fff</a>, rewritten in <a href="https://github.com/anomalyco/blood">Blood</a> and checked against the original.</i>
 </p>
 
-Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 6,300 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
+Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 6,700 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
 
 On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 6 CPUs](#benchmarks) with 4 threads:
 
@@ -17,7 +17,7 @@ On two large repositories its output is **byte-identical** to fff's for every qu
 > [!WARNING]
 > **Did you build bfff 0.2.0 or 0.3.0 with Clang 18?** That is what `apt install clang` gives you on Ubuntu 24.04. Clang 18 can miscompile one line of those versions. Fuzzy search then leaves out some files, repeats others, and changes its order from run to run. Update to 0.3.1 and build again. `clang --version` shows which one you have; Clang 16, 17, 19, 20 and 21 were not affected.
 
-This is a port of the search engine, not of the whole product: there is no file watcher, frecency, regex grep, MCP server or editor plugin. Read [what is ported](#what-is-ported) before relying on it.
+This is a port of the search engine, not of the whole product: there is no file watcher, frecency, regex grep or editor plugin. AI agents can use both searches through [`bfff mcp`](#ai-agents). Read [what is ported](#what-is-ported) before relying on it.
 
 ---
 
@@ -99,6 +99,38 @@ blood build --pgo generate=/tmp/pgo -o bfff-train
 llvm-profdata merge -o /tmp/pgo/merged.profdata /tmp/pgo/*.profraw
 blood build --pgo use=/tmp/pgo/merged.profdata -o bfff-bin
 ```
+
+</details>
+
+<details id="ai-agents">
+<summary>
+<h2>AI agents (MCP server)</h2>
+</summary>
+
+`bfff mcp` gives Claude Code, Cursor and other [MCP](https://modelcontextprotocol.io) clients two tools. For Claude Code, run this in the project's folder:
+
+```sh
+claude mcp add bfff -- /path/to/bfff mcp
+```
+
+For clients with a configuration file:
+
+```json
+{ "mcpServers": { "bfff": { "command": "/path/to/bfff", "args": ["mcp", "/path/to/project"] } } }
+```
+
+| Tool | Arguments | Answer |
+|---|---|---|
+| `find_files` | `query` with the [constraints](#constraints) above, `limit` (20, at most 200), `offset` | Paths, best match first |
+| `grep` | `pattern`, always taken literally; `filter`: constraints, or words that have to be in the path; `limit` (50, at most 200), `offset` | Matching lines with their numbers, grouped by file, newest files first. Lines over 200 bytes are cut around the match |
+
+- **Results are never out of date.** Every call lists the folder again. On the laptop below, with VS Code's 21,577 files, `find_files` answers in 8 ms and `grep` in 13–41 ms.
+- **Nothing runs between calls**: no watcher, no index to refresh. The process then holds about 20 MB.
+- **The tools only read**, and only files below the folder. bfff makes no network connections. [`SECURITY.md`](./SECURITY.md) has the details.
+- `--indexed` works as [for `grep`](#search-contents): a search that finds nothing took 18 ms instead of 41, and the process held up to 34 MB.
+- It speaks MCP 2026-07-28 and the four versions before it, over stdin and stdout.
+
+fff's own MCP server can do more: regular expressions, lines around a match, declarations, and ranking by git status and recent use.
 
 </details>
 
@@ -357,7 +389,7 @@ A saved index stores a 64-bit stamp for each file, made from its path, size, ino
 
 bfff takes the part of fff that answers a search (the index, the fuzzy matcher, the ranking and plain-text grep) and rebuilds it in Blood. The original is the reference: both programs get the same inputs, and their complete output has to match.
 
-Use [fff](https://github.com/dmtrKovalenko/fff) if you need file search in an editor, an agent or your own application. It has the bindings, the watcher and the features listed as not ported below. Use bfff if you want fff's search in a small Blood program, or a real-world comparison between Blood and Rust.
+Use [fff](https://github.com/dmtrKovalenko/fff) if you need file search in an editor or your own application, or richer tools for agents. It has the bindings, the watcher and the features listed as not ported below. Use bfff if you want fff's search in a small Blood program, or a real-world comparison between Blood and Rust.
 
 Blood is early pre-alpha, so expect new compiler releases to break the build.
 
@@ -372,7 +404,7 @@ Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
 | Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (64 x u8 lanes and 32 x u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
 | Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
 | Grep | Plain-text mode: smart case, rare-byte SIMD scan, content index (another design than fff's, see [below](#content-index)), one match per line with every highlight range, 512-byte display cut, 200 matches per file (no limit with `--limit 0`), page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, keeping the content index up to date while files change, time budget/abort |
-| Other | Parallel search on `std.tasks` workers | Directory search, mixed search, C/Node/Python/Lua bindings, MCP server, Neovim plugin, Windows and macOS specifics |
+| Other | Parallel search on `std.tasks` workers. The [MCP server](#ai-agents) is bfff's own | Directory search, mixed search, C/Node/Python/Lua bindings, fff's MCP server, Neovim plugin, Windows and macOS specifics |
 
 Known differences inside the ported area:
 
@@ -396,9 +428,10 @@ Known differences inside the ported area:
 - `search.blood` - `score.rs`, `index/constraints.rs`, `path_utils.rs`: matching rounds, scoring, top-k.
 - `grep.blood` - `grep/`, `fff-grep`, `simd_string_utils/memmem.rs`: literal search and content cache.
 - `main.blood` - Command line.
+- `mcp.blood` - The MCP server. Not from fff.
 - `bfff_tests.blood` - Unit tests (fff's and frizbee's own expectations where they apply).
 - `bfff_bench_tests.blood` - Benchmarks of the hot loops, for `blood bench bfff_bench_tests.blood`.
-- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `rivals.py`, `fuzz_index.py`, `hostile.sh`, `corpora.sh`.
+- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `rivals.py`, `fuzz_index.py`, `mcp.py`, `hostile.sh`, `corpora.sh`.
 - `assets/` - Logo and social preview image.
 
 ## Contributing
@@ -407,6 +440,7 @@ Bug reports and pull requests are welcome. Before you open one:
 
 - `blood test` and `blood test --release` must pass.
 - If you change the index, matcher, ranking or grep, `bench/verify.sh` must still end with `ALL IDENTICAL`, and `bench/hostile.sh` with `ALL PASSED`.
+- If you change the MCP server, `python3 bench/mcp.py PROGRAM` must pass.
 - If you claim a speedup, include `bench/bench.py` results from before and after.
 
 ## Security
@@ -415,7 +449,7 @@ Bug reports and pull requests are welcome. Before you open one:
 
 ## License
 
-MIT, see [`LICENSE`](./LICENSE). bfff is a derivative of [fff](https://github.com/dmtrKovalenko/fff) and [neo_frizbee](https://github.com/saghen/frizbee), both MIT licensed. Their license texts are in [`LICENSE-fff`](./LICENSE-fff) and [`LICENSE-frizbee`](./LICENSE-frizbee) and must stay with the code. The byte-frequency table in `grep.blood` comes from the memchr crate by way of fff.
+MIT, see [`LICENSE`](./LICENSE). bfff is a derivative of [fff](https://github.com/dmtrKovalenko/fff) and [neo_frizbee](https://github.com/saghen/frizbee), both MIT licensed. Their license texts are in [`LICENSE-fff`](./LICENSE-fff) and [`LICENSE-frizbee`](./LICENSE-frizbee) and must stay with the code. The MCP server learned from [uq](https://github.com/kaumnen/uq) how to serve old and new clients. The byte-frequency table in `grep.blood` comes from the memchr crate by way of fff.
 
 ## FAQ
 

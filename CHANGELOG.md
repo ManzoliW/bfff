@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+New: **`bfff mcp`, an MCP server** that gives AI agents two tools, `find_files` and `grep`. They only read, and only below one folder. Every call lists the folder again, so results are never out of date and nothing has to watch the files. It needs no new dependency and no new capability. [How to set it up](./README.md#ai-agents).
+
 ## 0.4.0 - 2026-12-28
 
 New: **a ready-made program for Linux**, `bfff-linux-x86_64.tar.gz`, so that you need neither Blood nor Clang. It runs on x86-64 with AVX2 and glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 and later), and it is the same file that CI compared with fff. `bfff --version` prints the version.

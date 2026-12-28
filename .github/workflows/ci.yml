@@ -39,6 +39,8 @@ jobs:
           ./bfff-bin grep . "fn Index.build" | grep -q "index.blood:"
       - name: Hostile folder trees, files and queries
         run: bash bench/hostile.sh ./bfff-bin
+      - name: MCP server
+        run: python3 bench/mcp.py ./bfff-bin
       - name: Files that change after a content index was saved
         run: |
           python3 bench/fuzz_saved.py ./bfff-bin 1 100
@@ -90,3 +92,4 @@ jobs:
           chmod +x bfff-bin
           ./bfff-bin lanes
           bash bench/verify.sh "$RUNNER_TEMP/corpora/${{ matrix.corpus }}"
+          python3 bench/mcp.py ./bfff-bin "$RUNNER_TEMP/corpora/${{ matrix.corpus }}"

@@ -1,0 +1,381 @@
+namespace bfff
+
+// `bfff mcp`: the two searches as tools for AI agents, over the Model Context Protocol. Every
+// line on stdin and stdout is one JSON message. Since version 2026-07-28 each request names its
+// version; before that, a client starts with `initialize`. The server speaks both.
+//
+// The tools only read, and only below the folder the server was started for. Every call lists
+// that folder again, so there is nothing to watch and no result can be out of date.
+// (uq, https://github.com/kaumnen/uq, showed how to serve both kinds of client from Blood.)
+
+priv const MCP_NEW: str = "2026-07-28"
+priv const MCP_OLD: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const MCP_META: str = "io.modelcontextprotocol"
+
+priv const PARSE_ERROR: i64 = -32700
+priv const INVALID_REQUEST: i64 = -32600
+priv const NO_METHOD: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const WRONG_VERSION: i64 = -32022
+
+/// A longer message ends the server.
+priv const MAX_MESSAGE: u64 = 4 << 20
+priv const MAX_RESULTS: u64 = 200
+priv const MAX_OFFSET: u64 = 100_000
+/// Longer lines are cut to about this many bytes around the match.
+priv const MAX_LINE_SHOWN: u64 = 200
+
+/// A model reads all of this in every session, so it is short.
+priv const TOOLS: str = r#"[{"name":"find_files","title":"Find files","description":"Find files by name or path, best match first. The search is fuzzy: letters may be missing or wrong. Files that git ignores are left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Parts of the name or path, for example `usrcontroler` or `net client`. Can be narrowed down in the same string with `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path) and `!test` (not in the path). No other globs. Empty: the files changed last."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"20 by default"},"offset":{"type":"integer","minimum":0,"description":"how many results to skip, for the next page"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"grep","title":"Search in files","description":"Find the lines that contain a text, in the files changed last first. The text is taken literally, it is not a regular expression. Without capital letters in it, case is ignored. Files that git ignores and binary files are left out.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"the text, within one line"},"filter":{"type":"string","description":"Which files to search, by default all. Separated by spaces: `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path), `client` (in the path), `!test` (not in the path). No other globs."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"how many lines, 50 by default"},"offset":{"type":"integer","minimum":0,"description":"how many lines to skip, for the next page"}},"required":["pattern"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+
+/// What is wrong with a call, in words that help the model to repair it.
+priv struct BadCall { msg: str }
+
+priv struct McpServer {
+    /// `dir` is the folder to search, without links.
+    flags: Flags
+    /// There was an `initialize`.
+    greeted: bool = false
+}
+
+/// Who gets an answer: the request's id as JSON, and whether it speaks `MCP_NEW`.
+priv struct Asker {
+    id: str
+    is_new: bool
+}
+
+/// `bfff mcp [DIR] [--indexed] [--threads N]`
+priv fn mcp_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let has_dir = args.len() > 1 && !args[1].starts_with("--")
+    let all: Vec<str> = ["mcp", if has_dir { args[1].clone() } else { "." }]
+    let from: u64 = if has_dir { 2 } else { 1 }
+    for i in from..args.len() { all.push(args[i].clone()) }
+    let f = parse_flags(all)
+    if !f.ok || f.query_set || f.queries.len() > 0 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    f.dir = std.sys.Fs.resolve(f.dir)?
+    if std.sys.Fs.stat(f.dir)?.kind != std.sys.FileKind.Dir {
+        std.sys.Stdio.eprintln("bfff: ${f.dir} is not a folder")
+        return 2
+    }
+    // some clients start their servers there
+    if !has_dir && f.dir == "/" {
+        std.sys.Stdio.eprintln("bfff: started in /, name the folder to search: bfff mcp DIR")
+        return 2
+    }
+    if std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("bfff: waiting for an MCP client on stdin, Ctrl+D ends") }
+    let s = McpServer { flags: f }
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_MESSAGE))
+    let out = std.bytes.Bytes.new()
+    loop {
+        let next = try { input.next_line_bytes()? } catch {
+            std.io.TooLong { .. } => {
+                std.sys.Stdio.eprintln("bfff: a message over $MAX_MESSAGE bytes")
+                return 1
+            },
+            _ => ?,
+        }
+        let .Some(line) = next else { return 0 }
+        out.clear()
+        mcp_receive(mut s, line, mut out)
+        if out.len() > 0 {
+            out.push_byte('\n')
+            std.sys.Stdio.write_out(out)?
+        }
+    }
+}
+
+/// Puts the answer to one line in `out`; notifications get none.
+priv fn mcp_receive(mut s: McpServer, line: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let blank = true
+    for i in 0..line.len() { blank = blank && is_space(line[i]) }
+    if blank { return }
+    let m = std.json.Value.parse_bytes(line) catch {
+        std.json.Bad { .. } => {
+            push_fault(mut out, "null", PARSE_ERROR, "Parse error: Invalid JSON", "")
+            return
+        },
+    }
+    if !m.is_array() || m.len() == 0 {
+        mcp_answer(mut s, m, mut out)
+        return
+    }
+    // only version 2025-03-26 has several messages in a line
+    out.push_byte('[')
+    for i in 0..m.len() {
+        let before = out.len()
+        if before > 1 { out.push_byte(',') }
+        let from = out.len()
+        if m.at_view(i) is .Some(one) { mcp_answer(mut s, one, mut out) }
+        if out.len() == from { out.truncate(before) }
+    }
+    if out.len() == 1 { out.clear() } else { out.push_byte(']') }
+}
+
+priv fn mcp_answer(mut s: McpServer, m: std.json.Value, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let id = ""
+    if m.get_view("id") is .Some(v) && (v.is_str() || v.is_number()) { id = v.encode() }
+    let .Some(method) = text_of(m, "method") else {
+        // an answer, though nobody asked for one, is not worth a complaint
+        if m.get_view("result") is .None && m.get_view("error") is .None { push_fault(mut out, if id == "" { "null" } else { id }, INVALID_REQUEST, "Invalid request", "") }
+        return
+    }
+    if m.get_view("id") is .None { return }
+    if id == "" || text_of(m, "jsonrpc") != .Some("2.0") {
+        push_fault(mut out, if id == "" { "null" } else { id }, INVALID_REQUEST, "Invalid request", "")
+        return
+    }
+    let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
+    let params = m.get("params") ?? empty.clone()
+
+    if method == "initialize" {
+        s.greeted = true
+        let wanted = text_of(params, "protocolVersion") ?? ""
+        let version = MCP_OLD[0]
+        for i in 0..MCP_OLD.len() { if MCP_OLD[i] == wanted { version = MCP_OLD[i] } }
+        push_start(mut out, Asker { id, is_new: false })
+        out.push_str("\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${server_info()},\"instructions\":")
+        std.json.push_str(mut out, instructions(s))
+        out.push_str("}}")
+        return
+    }
+
+    let is_new = false
+    let meta = params.get("_meta") ?? std.json.Value.Null
+    if meta.get_view("$MCP_META/protocolVersion") is .Some(v) {
+        is_new = true
+        if v.as_str() != .Some(MCP_NEW) {
+            push_fault(mut out, id, WRONG_VERSION, "Unsupported protocol version", "{\"supported\":[\"$MCP_NEW\",\"${std.text.join(MCP_OLD.to_vec(), "\",\"")}\"],\"requested\":${v.encode()}}")
+            return
+        }
+        let able = meta.get("$MCP_META/clientCapabilities") ?? std.json.Value.Null
+        if !able.is_object() {
+            push_fault(mut out, id, INVALID_PARAMS, "_meta has no $MCP_META/clientCapabilities", "")
+            return
+        }
+    } else if !s.greeted && method != "ping" {
+        push_fault(mut out, id, INVALID_PARAMS, "_meta has no $MCP_META/protocolVersion, and there was no initialize", "")
+        return
+    }
+
+    let asker = Asker { id: id.clone(), is_new }
+    // the tools never change while the server runs
+    let lasts = if is_new { "\"ttlMs\":3600000,\"cacheScope\":\"private\"," } else { "" }
+    if method == "ping" && !is_new {
+        push_start(mut out, asker)
+        out.push_str("}}")
+    } else if method == "server/discover" && is_new {
+        push_start(mut out, asker)
+        out.push_str("$lasts\"supportedVersions\":[\"$MCP_NEW\"],\"capabilities\":{\"tools\":{}},\"instructions\":")
+        std.json.push_str(mut out, instructions(s))
+        out.push_str("}}")
+    } else if method == "tools/list" {
+        push_start(mut out, asker)
+        out.push_str("$lasts\"tools\":")
+        out.push_str(TOOLS)
+        out.push_str("}}")
+    } else if method == "tools/call" {
+        let name = text_of(params, "name") ?? ""
+        if name != "find_files" && name != "grep" {
+            push_fault(mut out, id, INVALID_PARAMS, "Unknown tool: $name", "")
+            return
+        }
+        let text = std.bytes.Bytes.new()
+        let note = ""
+        let failed = false
+        try {
+            let given = params.get("arguments") ?? empty.clone()
+            note = if name == "grep" { mcp_grep(s, given, mut text)? } else { mcp_find(s, given, mut text)? }
+        } catch {
+            BadCall { msg } => {
+                failed = true
+                note = msg
+            },
+            std.sys.IoError { path, .. } => {
+                failed = true
+                note = "could not read $path"
+            },
+        }
+        push_start(mut out, asker)
+        out.push_str("\"content\":[")
+        // the note is apart, so that no line of a file can pass for it
+        if !failed && text.len() > 0 {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut out, std.text.from_utf8_lossy(text))
+            out.push_str("},")
+        }
+        out.push_str("{\"type\":\"text\",\"text\":")
+        std.json.push_str(mut out, note)
+        out.push_str(if failed { "}],\"isError\":true}}" } else { "}],\"isError\":false}}" })
+    } else {
+        push_fault(mut out, id, NO_METHOD, "Method not found", "")
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+priv fn server_info() -> str { "{\"name\":\"bfff\",\"version\":\"$VERSION\"}" }
+
+priv fn instructions(s: McpServer) -> str {
+    "bfff searches the files below ${s.flags.dir}: find_files by name, grep by content. Paths in results start from there. Every call sees the files as they are now."
+}
+
+/// The start of an answer; its fields and `}}` come next.
+priv fn push_start(mut out: std.bytes.Bytes, to: Asker) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${to.id},\"result\":{")
+    if to.is_new { out.push_str("\"resultType\":\"complete\",\"_meta\":{\"$MCP_META/serverInfo\":${server_info()}},") }
+}
+
+/// `id` and `data` are JSON; no data when it is empty.
+priv fn push_fault(mut out: std.bytes.Bytes, id: str, code: i64, message: str, data: str) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":")
+    std.json.push_str(mut out, message)
+    if data.len() > 0 { out.push_str(",\"data\":$data") }
+    out.push_str("}}")
+}
+
+// --- the tools ---
+
+/// Fails on arguments the tool does not have: leaving out, say, a `path` without a word would
+/// answer another question than the one asked.
+priv fn check_names(args: std.json.Value, known: [str]) fails { BadCall } {
+    if !args.is_object() { fail BadCall { msg: "the arguments have to be an object" } }
+    let probe = args.clone()
+    if probe is .Object { keys, .. } {
+        for k in 0..keys.len() {
+            let found = false
+            for i in 0..known.len() { if keys[k] == known[i] { found = true } }
+            if !found { fail BadCall { msg: "there is no argument `${keys[k]}`, only ${std.text.join(known.to_vec(), ", ")}" } }
+        }
+    }
+}
+
+priv fn text_arg(args: std.json.Value, name: str, needed: bool) -> str fails { BadCall } {
+    if args.get_view(name) is .Some(v) && !v.is_null() {
+        if v.as_str() is .Some(text) { return text }
+        fail BadCall { msg: "`$name` has to be a string" }
+    }
+    if needed { fail BadCall { msg: "`$name` is missing" } }
+    ""
+}
+
+/// Models also send `20.0` and `"20"`.
+priv fn count_arg(args: std.json.Value, name: str, otherwise: u64, least: u64, most: u64) -> u64 fails { BadCall } {
+    let .Some(v) = args.get_view(name) else { return otherwise }
+    if v.is_null() { return otherwise }
+    let n = v.as_u64()
+    if n is .None && v.as_str() is .Some(digits) {
+        let good = true
+        let parsed = number(digits, mut good)
+        if good { n = .Some(parsed) }
+    }
+    if n is .None && v.as_f64() is .Some(x) && x >= 0.0 && x <= 1000000.0 { n = .Some(x.to_u64()) }
+    let .Some(got) = n else { fail BadCall { msg: "`$name` has to be a whole number, $least or more" } }
+    std.num.clamp(got, least, most)
+}
+
+priv fn skipped_note(ix: Index) -> str { if ix.skipped > 0 { " ${ix.skipped} files or folders could not be read and are missing here." } else { "" } }
+
+priv fn no_glob(cs: Vec<Constraint>) fails { BadCall } {
+    for i in 0..cs.len() {
+        if cs[i].kind is .Glob { fail BadCall { msg: "`${cs[i].text}` is a glob, which bfff does not know. Use `*.ts *.tsx` for extensions, `src/net/` for a folder and `!test` to leave paths out." } }
+    }
+}
+
+priv fn mcp_find(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { BadCall, std.sys.IoError } {
+    check_names(args, ["query", "limit", "offset"])?
+    let q = Query.parse(text_arg(args, "query", true)?, false)
+    no_glob(q.constraints)?
+    let limit = count_arg(args, "limit", 20, 1, MAX_RESULTS)?
+    let offset = count_arg(args, "offset", 0, 0, MAX_OFFSET)?
+    // as for `bfff find`
+    let listing = q.ranks()
+    let ix = if listing { Index.list(s.flags.dir)? } else { Index.build(s.flags.dir)? }
+    let r = find_once(ix, q, listing, SearchOptions { limit, offset, threads: thread_count(s.flags), lanes: s.flags.lanes })
+    if r.unsupported.len() > 0 { fail BadCall { msg: r.unsupported.clone() } }
+    for k in 0..r.hits.len() {
+        push_visible(mut text, ix.path(r.hits[k].file), false)
+        text.push_byte('\n')
+    }
+    let next = offset + r.hits.len()
+    let rest = if r.hits.len() == 0 && offset == 0 {
+        "No file matches."
+    } else if next < r.total_matched && r.hits.len() > 0 {
+        "${r.hits.len()} of ${r.total_matched} matches. The next ones: offset $next."
+    } else {
+        "${r.hits.len()} of ${r.total_matched} matches."
+    }
+    "$rest${skipped_note(ix)}"
+}
+
+priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { BadCall, std.sys.IoError } {
+    check_names(args, ["pattern", "filter", "limit", "offset"])?
+    let pattern = text_arg(args, "pattern", true)?
+    if pattern.len() == 0 { fail BadCall { msg: "`pattern` is empty" } }
+    if pattern.contains("\n") { fail BadCall { msg: "`pattern` has to be within one line" } }
+    // a word that is no constraint has to be in the path
+    let q = Query.parse("${text_arg(args, "filter", false)?} x", true)
+    no_glob(q.constraints)?
+    for i in 0..q.parts.len() {
+        if i + 1 < q.parts.len() { q.constraints.push(Constraint { kind: .Text, text: q.parts[i].clone(), negate: false }) }
+    }
+    let limit = count_arg(args, "limit", 50, 1, MAX_RESULTS)?
+    let offset = count_arg(args, "offset", 0, 0, MAX_OFFSET)?
+
+    let indexed = s.flags.indexed
+    let ix = if indexed { Index.build_stamped(s.flags.dir)? } else { Index.build(s.flags.dir)? }
+    let reader = Reader.new(ix)
+    let cache = ContentCache.none(ix)
+    if indexed { use_saved_index(s.flags, ix, mut cache) }
+    // one more, to know whether there is a next page
+    let o = GrepOptions { page_limit: offset + limit + 1, max_matches_per_file: 0, threads: thread_count(s.flags) }
+    let r = grep_literal(ix, mut cache, pattern, q.constraints, o, mut reader)
+    ContentCache.close(move cache)
+    if r.unsupported.len() > 0 { fail BadCall { msg: r.unsupported.clone() } }
+
+    let end = std.num.min(r.lines.matches.len(), offset + limit)
+    let last = std.u32.MAX
+    for k in std.num.min(offset, end)..end {
+        let m = r.lines.matches[k]
+        if m.file != last {
+            if text.len() > 0 { text.push_byte('\n') }
+            push_visible(mut text, ix.path(m.file), false)
+            text.push_byte('\n')
+            last = m.file
+        }
+        text.push_str("${m.line}: ")
+        let at = if m.span_count > 0 { r.lines.span_start(m, 0) } else { 0 }
+        push_line(mut text, r.lines.line(m), at)
+        text.push_byte('\n')
+    }
+    let shown = end - std.num.min(offset, end)
+    let rest = if r.lines.matches.len() == 0 {
+        "No line matches in ${r.filtered} files."
+    } else if r.lines.matches.len() > end {
+        "$shown lines, there are more: offset $end."
+    } else {
+        "$shown lines, these are all${if offset > 0 { " that are left" } else { "" }}."
+    }
+    let unread = if r.lines.unreadable > 0 { " ${r.lines.unreadable} files could not be read." } else { "" }
+    "$rest$unread${skipped_note(ix)}"
+}
+
+/// Whether a character starts at `i`.
+priv fn starts_char(text: [u8], i: u64) -> bool { i >= text.len() || text[i] & 0xC0 != 0x80 }
+
+/// The line, or what is around `at` when it is long.
+priv fn push_line(mut out: std.bytes.Bytes, line: [u8], at: u64) {
+    let from: u64 = 0
+    let to = line.len()
+    if to > MAX_LINE_SHOWN {
+        from = std.u64.saturating_sub(std.num.min(at, to), MAX_LINE_SHOWN / 3)
+        while !starts_char(line, from) { from += 1 }
+        to = std.num.min(from + MAX_LINE_SHOWN, to)
+        while !starts_char(line, to) { to += 1 }
+    }
+    if from > 0 { out.push_str("...") }
+    push_visible(mut out, std.text.from_utf8_lossy(line[from..to]), true)
+    if to < line.len() { out.push_str("...") }
+}
