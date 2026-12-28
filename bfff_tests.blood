@@ -117,10 +117,15 @@ priv fn scan_agrees(needle: [u8], hay: [u8], typos: u64, scoring: Scoring, lanes
         if bound == NO_MATCH || bound < hit.score.to_u32() { return false }
         if s.can_probe(hay.len()) {
             for levels in 0..PROBE_LEVELS + 1 {
-                let from = needle.len() * levels / 3
-                let p = s.probe(buf, 0, hay.len(), levels, from)
+                // around the end column, which can lie past the path when the last bytes are typos
+                let end = hit.end_col.to_u64()
+                for from in std.u64.saturating_sub(end, 1)..end + 2 {
+                    let q = s.probe(buf, 0, hay.len(), levels, from)
+                    if end >= from && (q.score_from == NO_MATCH || q.score_from < hit.score.to_u32()) { return false }
+                    if end >= from && end >= hay.len() && s.score_past(end - hay.len()) < hit.score.to_u32() { return false }
+                }
+                let p = s.probe(buf, 0, hay.len(), levels, 0)
                 if p.score < hit.score.to_u32() { return false }
-                if hit.end_col.to_u64() >= from && (p.score_from == NO_MATCH || p.score_from < hit.score.to_u32()) { return false }
                 if p.known && !(p.score == hit.score.to_u32() && p.end_col == hit.end_col && p.exact == hit.exact) { return false }
             }
         }
@@ -168,6 +173,10 @@ test "top-k pruning: the scan accepts what the prefilter accepts and bounds the 
                 needle[at] = needle[at - 1]
                 needle[at - 1] = c
             }
+        }
+        if rng.below(4) == 0 {
+            // typos at the end, often repeating a byte the path ends with
+            for i in 0..1 + rng.below(3) { needle.push(if rng.below(2) == 0 { needle[needle.len() - 1] } else { bytes[rng.below(bytes.len())] }) }
         }
         if rng.below(2) == 0 {
             for i in 0..needle.len() { needle[i] = if needle[i] >= 'A' && needle[i] <= 'Z' { needle[i] + 32 } else { needle[i] } }
@@ -232,6 +241,9 @@ test "top-k pruning: cases random paths rarely reach" {
             assert scan_agrees("readme.md", "readme.md", 2, scoring, ALL_LANES[l])
             // the same occurrence twice: the first one gives the end column
             assert scan_agrees("chat", "src/chat/chat.ts", 2, scoring, ALL_LANES[l])
+            // the best end column lies in the padding after the path
+            assert scan_agrees("abccz", "abc", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("abccz", "xx/abc", 2, scoring, ALL_LANES[l])
             assert scan_agrees("a", "a", 2, scoring, ALL_LANES[l])
             assert scan_agrees("ab", "", 2, scoring, ALL_LANES[l])
             assert scan_agrees("abc", "", 2, scoring, ALL_LANES[l])

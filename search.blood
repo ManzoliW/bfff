@@ -746,7 +746,8 @@ priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, mut top: TopK) {
         let score = if parts == 1 { cand.bound.to_u32() } else { std.num.min(j.scanners[k].scan(ix.arena, start, len), UNBOUNDED) }
         j.found.push(Probe { score, known: false, end_col: 0, exact: false, score_from: score })
     }
-    j.named = if bonuses.name_from < len { j.found[anchor].score } else { NO_MATCH }
+    j.named = j.found[anchor].score
+    if bonuses.name_from >= len { j.named = std.num.min(j.named, j.scanners[anchor].score_past(bonuses.name_from - len)) }
     if !j.in_reach(ix, file, mut bonuses, top) { return }
     for step in 0..parts {
         // the anchor first: it settles the filename bonus

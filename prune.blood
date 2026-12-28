@@ -654,6 +654,14 @@ pub fn Scanner.score_at(s: Scanner, level: u64, len: u64) -> u32 {
     std.u64.saturating_sub(s.best + bonus, 4 * level).to_u32()
 }
 
+/// Upper bound on the score if frizbee's end column is `beyond` columns past the end of the
+/// path. Its last chunk is padded, and an alignment that skips the last needle bytes can walk
+/// into the padding to avoid opening a second gap.
+pub fn Scanner.score_past(s: Scanner, beyond: u64) -> u32 {
+    if !s.probes { return UNBOUNDED }
+    std.u64.saturating_sub(s.best, s.gain + s.open + beyond).to_u32()
+}
+
 /// Bounds the score of a path that `scan` accepts, trying loss levels `0..levels`. If none
 /// survives the result is `score_at(levels)`. Requires `can_probe(len)`.
 pub fn Scanner.probe(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64, from: u64) -> Probe {
@@ -826,11 +834,12 @@ priv fn Scanner.probe_words(mut s: Scanner, hay: [u8], base: u64, len: u64, leve
         while e < top {
             let t0: u64 = if e > 0 { k0[e - 1] } else { 0 }
             let t1: u64 = if e > 0 { k1[e - 1] } else { 0 }
-            if (((m0[e] | t0) & far0) | ((m1[e] | t1) & far1)) != 0 { break }
+            // (after skipped needle bytes the end can be anywhere to the right, see `score_past`)
+            if ((m0[e] & far0) | (m1[e] & far1) | t0 | t1) != 0 { break }
             e += 1
         }
         let p = s.at_most(d, len)
-        p.score_from = if from >= len { NO_MATCH } else { s.score_at(e, len) }
+        p.score_from = s.score_at(e, len)
         return p
     }
     s.at_most(top, len)
