@@ -115,6 +115,16 @@ priv fn scan_agrees(needle: [u8], hay: [u8], typos: u64, scoring: Scoring, lanes
     let x = SwScratch.new()
     if m.match_one(mut x, buf, 0, hay.len(), 0) is .Some(hit) {
         if bound == NO_MATCH || bound < hit.score.to_u32() { return false }
+        if s.is_prefix() {
+            let p = s.prefix_match(buf, 0, hay.len(), 0)
+            if !(p.score == hit.score.to_u32() && p.end_col == hit.end_col && p.exact == hit.exact) { return false }
+        }
+        let name: u64 = match std.bytes.rfind_byte(hay, '/') {
+            .Some(p) => p + 1,
+            .None => 0,
+        }
+        let from = name + needle.len() - 1
+        if name > 0 && hit.end_col.to_u64() >= from && s.score_in_name(from, hay.len()) < hit.score.to_u32() { return false }
         if s.can_probe(hay.len()) {
             for levels in 0..PROBE_LEVELS + 1 {
                 // around the end column, which can lie past the path when the last bytes are typos
@@ -164,6 +174,13 @@ test "top-k pruning: the scan accepts what the prefilter accepts and bounds the 
             }
         }
         while needle.len() < 2 { needle.push(bytes[rng.below(alphabet)]) }
+        if rng.below(8) == 0 {
+            // a path that starts with the needle
+            let rest = std.slice.to_vec(hay)
+            hay.clear()
+            hay.push_bytes(needle)
+            hay.push_bytes(rest)
+        }
         // typos: replace, drop or swap a few bytes
         for i in 0..rng.below(5) {
             let at = rng.below(needle.len())
@@ -224,7 +241,7 @@ test "the batch scan answers like the one-path scan" (seed: u64) {
             s.scan_batch(hay, at, len, chunks)
             for p in 0..BATCH {
                 assert s.batch_bound(p) == s.scan(hay, at[p].to_u64(), len[p].to_u64())
-                if s.batch_bound(p) != NO_MATCH { assert s.batch_cuts(p) == s.cuts() }
+                if s.batch_bound(p) != NO_MATCH { assert s.batch_cuts(p) == s.cuts() && s.batch_is_prefix(p) == s.is_prefix() }
             }
         }
     }

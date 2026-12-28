@@ -58,12 +58,15 @@ pub struct Scanner {
     priv fallback: Matcher
     /// Cuts the last scanned path forces on the needle: see `cuts`.
     priv cuts: u32
+    /// The last scanned path starts with the needle: see `is_prefix`.
+    priv leads: bool
     /// `scan_batch`'s occurrence masks: one `u32` per path, for each 32-byte chunk of each
     /// distinct byte, then for the delimiter and the capitalization bonus columns.
     priv wide: Vec<u32>
     /// `scan_batch`'s answers.
     priv bounds: [u32; 8]
     priv batch_cuts: [u32; 8]
+    priv batch_leads: u64
     /// Columns of the current path with a delimiter or a capitalization bonus.
     priv after: [u64; 4]
     priv humps: [u64; 4]
@@ -77,6 +80,8 @@ pub struct Scanner {
     priv short: [u64; 64]
     priv lost: [u64; 65]
     priv short_total: u64
+    /// See `score_in_name`.
+    priv name_loss: u64
 }
 
 priv fn is_delimiter(c: u8) -> bool { !(is_upper(c) || is_lower(c) || is_digit(c) || c > 127) }
@@ -154,6 +159,8 @@ pub fn Scanner.new(needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> 
         exact: scoring.exact_match_bonus.to_u64(),
         fallback: Matcher.new(needle, typos, scoring, lanes),
         cuts: 0,
+        leads: false,
+        batch_leads: 0,
         wide: Vec.filled((distinct_count + 2) * MAX_CHUNKS * BATCH, 0),
         bounds: [0; 8],
         batch_cuts: [0; 8],
@@ -166,6 +173,7 @@ pub fn Scanner.new(needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> 
         short,
         lost,
         short_total,
+        name_loss: name_loss(needle, gain),
     }
 }
 
@@ -175,12 +183,21 @@ pub fn Scanner.scan(mut s: Scanner, hay: [u8], base: u64, len: u64) -> u32 {
     if s.usable && len <= 64 && len > 0 { return s.scan_words(hay, base, len, 1) }
     if s.usable && len <= 64 * SCAN_WORDS && len > 0 { return s.scan_long(hay, base, len) }
     s.cuts = 0
+    s.leads = false
     if s.fallback.accepts(hay, base, len) { UNBOUNDED } else { NO_MATCH }
 }
 
 /// How many pieces the needle has to be cut into so that each occurs in the path just scanned
 /// (0 if unknown). Not a bound, but a good guess at which paths score best.
 pub fn Scanner.cuts(s: Scanner) -> u32 { s.cuts }
+
+/// Whether the path just scanned starts with the needle and nothing can score higher, so that
+/// `prefix_match` is its match.
+pub fn Scanner.is_prefix(s: Scanner) -> bool { s.leads && s.probes && s.short_total == 0 }
+
+pub fn Scanner.prefix_match(s: Scanner, hay: [u8], base: u64, len: u64, from: u64) -> Probe {
+    s.known(hay, base, len, 0, s.n - 1, from)
+}
 
 @inline(never)
 priv fn Scanner.scan_long(mut s: Scanner, hay: [u8], base: u64, len: u64) -> u32 {
@@ -297,6 +314,8 @@ priv fn Scanner.scan_words(mut s: Scanner, hay: [u8], base: u64, len: u64, words
         }
     }
     s.cuts = cuts
+    // after one cut (the first byte's) `piece` holds the ends of whole occurrences
+    s.leads = cuts == 1 && ((piece[(n - 1) >> 6] >> ((n - 1) & 63)) & 1) != 0
     let common: u64 = 0
     for w in 0..words { common += (~v[w]).popcount() }
     if common + s.typos < n { return NO_MATCH }
@@ -360,17 +379,17 @@ priv fn Scanner.chunk_mask(s: Scanner, batch: bool, chunks: u64, lane: u64, i: u
 /// path with one typo less is never behind. (Where the walk drops a byte, a path that is
 /// further along matched that byte, and so no later than the walk stands.)
 @overflow(wrap)
-priv fn Scanner.greedy_2_typos(s: Scanner, batch: bool, chunks: u64, lane: u64, len: u64) -> bool {
+priv fn Scanner.greedy_2_typos(s: Scanner, len: u64) -> bool {
     let all = (len + 31) / 32
     let c: u64 = 0
     let open: u64 = std.u64.MAX
     let dropped: u64 = 0
     for i in 0..s.n {
         let at = c
-        let hit = s.half_mask(batch, chunks, lane, i, at) & open
+        let hit = s.half_mask(false, 0, 0, i, at) & open
         while hit == 0 && at + 1 < all {
             at += 1
-            hit = s.half_mask(batch, chunks, lane, i, at)
+            hit = s.half_mask(false, 0, 0, i, at)
         }
         if hit == 0 {
             dropped += 1
@@ -387,7 +406,7 @@ priv fn Scanner.greedy_2_typos(s: Scanner, batch: bool, chunks: u64, lane: u64, 
 /// bytes in order), decision only.
 @overflow(wrap)
 priv fn Scanner.accepts_2_typos(s: Scanner, batch: bool, wide_chunks: u64, lane: u64, len: u64) -> bool {
-    if s.greedy_2_typos(batch, wide_chunks, lane, len) { return true }
+    if !batch && s.greedy_2_typos(len) { return true }
     let n = s.n
     let width: u64 = if s.half_chunks { 32 } else { 64 }
     let chunks = (len + width - 1) / width
@@ -457,13 +476,14 @@ pub fn Scanner.can_batch(s: Scanner) -> bool { s.usable }
 /// `scan`'s answer for path `lane` of the last batch.
 pub fn Scanner.batch_bound(s: Scanner, lane: u64) -> u32 { s.bounds[lane] }
 pub fn Scanner.batch_cuts(s: Scanner, lane: u64) -> u32 { s.batch_cuts[lane] }
+pub fn Scanner.batch_is_prefix(s: Scanner, lane: u64) -> bool { ((s.batch_leads >> lane) & 1) != 0 && s.probes && s.short_total == 0 }
 
 /// Scans the paths `hay[at[l]..at[l] + len[l]]`, each 1 to `32 * chunks` bytes long.
 pub fn Scanner.scan_batch(mut s: Scanner, hay: [u8], at: [u32], len: [u32], chunks: u64) {
     if s.hump == 0 {
-        if chunks == 1 { s.batch_kernel(hay, at, len, 1, false) } else if chunks == 2 { s.batch_kernel(hay, at, len, 2, false) } else if chunks == 3 { s.batch_kernel(hay, at, len, 3, false) } else if chunks == 4 { s.batch_kernel(hay, at, len, 4, false) } else { s.batch_kernel(hay, at, len, MAX_CHUNKS, false) }
+        if chunks == 1 { s.batch_kernel(hay, at, len, 1, false, s.typos == 2) } else if chunks == 2 { s.batch_kernel(hay, at, len, 2, false, s.typos == 2) } else if chunks == 3 { s.batch_kernel(hay, at, len, 3, false, s.typos == 2) } else if chunks == 4 { s.batch_kernel(hay, at, len, 4, false, s.typos == 2) } else { s.batch_kernel(hay, at, len, MAX_CHUNKS, false, s.typos == 2) }
     } else {
-        if chunks == 1 { s.batch_kernel(hay, at, len, 1, true) } else if chunks == 2 { s.batch_kernel(hay, at, len, 2, true) } else if chunks == 3 { s.batch_kernel(hay, at, len, 3, true) } else if chunks == 4 { s.batch_kernel(hay, at, len, 4, true) } else { s.batch_kernel(hay, at, len, MAX_CHUNKS, true) }
+        if chunks == 1 { s.batch_kernel(hay, at, len, 1, true, s.typos == 2) } else if chunks == 2 { s.batch_kernel(hay, at, len, 2, true, s.typos == 2) } else if chunks == 3 { s.batch_kernel(hay, at, len, 3, true, s.typos == 2) } else if chunks == 4 { s.batch_kernel(hay, at, len, 4, true, s.typos == 2) } else { s.batch_kernel(hay, at, len, MAX_CHUNKS, true, s.typos == 2) }
     }
 }
 
@@ -475,7 +495,7 @@ priv fn is_zero(x: simd<u32, 8>) -> simd<u32, 8> {
 
 @inline(always)
 @overflow(wrap)
-priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], chunks: u64, humps: bool) {
+priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], chunks: u64, humps: bool, walk: bool) {
     let n = s.n
     let rows = s.distinct.len()
     let after_row = rows * chunks * BATCH
@@ -529,6 +549,9 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
     let column0 = zero
     let regained = zero
     let last = zero
+    // `greedy_2_typos`: columns still ahead, and needle bytes dropped
+    let ahead: [simd<u32, 8>; 8] = [ones; 8]
+    let dropped = zero
     for i in 0..n {
         let row = s.row[i] / SCAN_WORDS * chunks * BATCH
         let any = zero
@@ -537,6 +560,7 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
         let any_delim = zero
         let any_hump = zero
         let longer = zero
+        let reached = zero
         let add_carry = zero
         let shift_carry = zero
         let piece_carry = zero
@@ -560,11 +584,24 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
             any = any | o
             pair = pair | side
             longer = longer | run
+            if walk { reached = reached | (o & ahead[c]) }
             any_delim = any_delim | (o & bonus)
             if humps {
                 let h = std.simd.u32x8.load_slice(s.wide, hump_row + c * BATCH)
                 any_hump = any_hump | (o & h)
                 pair_hump = pair_hump | (side & h)
+            }
+        }
+        if walk {
+            let miss = is_zero(reached)
+            dropped = dropped - miss
+            let passed = zero
+            for c in 0..chunks {
+                let hit = prev[c] & ahead[c]
+                // columns after the first hit: none here if it is in a later chunk
+                let after = passed | ~(hit ^ (hit - one))
+                if c + 1 < chunks { passed = passed | ~is_zero(hit) }
+                ahead[c] = (miss & ahead[c]) | (~miss & after)
             }
         }
         let cut = is_zero(longer)
@@ -591,9 +628,9 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
             bound = bound + (((free & ~is_zero(any_delim)) | (adjacent & follows)) & delimiter)
         }
         let here = ~is_zero(std.simd.u32x8.load_slice(s.wide, row) & one) & ~column0
-        let dropped = std.simd.u32x8.splat((s.gain * i).to_u32())
+        let unmatched = std.simd.u32x8.splat((s.gain * i).to_u32())
         let back = std.simd.u32x8.splat(s.prefix.to_u32()) + breaks
-        regained = regained | (here & std.simd.u32x8.select(back > dropped, back - dropped, zero))
+        regained = regained | (here & std.simd.u32x8.select(back > unmatched, back - unmatched, zero))
         column0 = column0 | here
     }
     let prefix = std.simd.u32x8.splat(s.prefix.to_u32())
@@ -602,11 +639,16 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
     for c in 0..chunks { common = common + std.simd.u32x8.popcount(~v[c]) }
     let totals = std.simd.u32x8.to_array(total)
     let commons = std.simd.u32x8.to_array(common)
+    let drops = std.simd.u32x8.to_array(dropped)
     s.batch_cuts = std.simd.u32x8.to_array(cuts)
+    let ends = [0u32; 8]
+    if (n - 1) / 32 < chunks { ends = std.simd.u32x8.to_array(piece[(n - 1) / 32]) }
+    s.batch_leads = 0
     for lane in 0..BATCH {
         let l = len[lane].to_u64()
         let c = commons[lane].to_u64()
-        let ok = c + s.typos >= n && (s.typos != 2 || c >= n || n <= 2 || s.accepts_2_typos(true, chunks, lane, l))
+        if s.batch_cuts[lane] == 1 && ((ends[lane].to_u64() >> ((n - 1) & 31)) & 1) != 0 { s.batch_leads = s.batch_leads | (1 << lane) }
+        let ok = c + s.typos >= n && (!walk || c >= n || n <= 2 || drops[lane] <= 2 || s.accepts_2_typos(true, chunks, lane, l))
         s.bounds[lane] = if ok { totals[lane] + if l == n { s.exact.to_u32() } else { 0 } } else { NO_MATCH }
     }
 }
@@ -652,6 +694,38 @@ pub fn Scanner.can_probe(s: Scanner, len: u64) -> bool { s.probes && len > 0 && 
 pub fn Scanner.score_at(s: Scanner, level: u64, len: u64) -> u32 {
     let bonus = if len == s.n { s.exact } else { 0 }
     std.u64.saturating_sub(s.best + bonus, 4 * level).to_u32()
+}
+
+/// The least a match loses that ends a needle's length or more into a filename. The last
+/// `needle.len()` columns up to its end are then all in the name (or past it), where no `/`
+/// matches. If the needle's last `/` matched before them, only the bytes after it can match in
+/// them, and each column left over costs a point or more, whatever bonus follows the gap. Each
+/// `/` given up instead costs its gain.
+priv fn name_loss(needle: [u8], gain: u64) -> u64 {
+    let least: u64 = std.u64.MAX
+    let given_up: u64 = 0
+    let matched: u64 = 0
+    let i = needle.len()
+    while i > 0 {
+        i -= 1
+        if needle[i] == '/' {
+            least = std.num.min(least, gain * given_up + needle.len() - matched)
+            given_up += 1
+        } else {
+            matched += 1
+        }
+    }
+    std.num.min(least, gain * given_up)
+}
+
+/// Upper bound on the score if frizbee's end column is `from` or further right, which has to be
+/// a needle's length or more into the filename of a path with `len` bytes and a directory part.
+pub fn Scanner.score_in_name(s: Scanner, from: u64, len: u64) -> u32 {
+    if !s.probes { return UNBOUNDED }
+    let bonus = if len == s.n { s.exact } else { 0 }
+    // past the end nothing matches: the last needle byte was skipped
+    let past = if from >= len { s.gain } else { 0 }
+    std.u64.saturating_sub(s.best + bonus, s.name_loss + past).to_u32()
 }
 
 /// Upper bound on the score if frizbee's end column is `beyond` columns past the end of the

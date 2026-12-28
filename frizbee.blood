@@ -224,7 +224,7 @@ pub fn Matcher.new(needle: [u8], max_typos: u64, scoring: Scoring, lanes: Lanes)
 /// Score with the scalar lane model instead of a SIMD kernel (cross-checks the kernels).
 pub fn Matcher.set_force_scalar(mut m: Matcher, on: bool) { m.force_scalar = on }
 
-pub fn Matcher.min_haystack_len(m: Matcher) -> u64 { m.min_haystack_len }
+pub fn Matcher.needle_len(m: Matcher) -> u64 { m.needle.len() }
 
 // ---------------------------------------------------------------------------
 // Prefilter (frizbee prefilter/algo/ascii_typos.rs)

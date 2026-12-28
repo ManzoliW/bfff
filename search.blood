@@ -531,6 +531,17 @@ priv struct Cand {
     guess: u16
 }
 
+/// A part's bound as `Matches.parts` stores it, with the top bit set if the path starts with the
+/// part (`Scanner.is_prefix`). `UNBOUNDED` has that bit set too; no other bound reaches it.
+priv const STARTS_WITH: u16 = 32768
+
+/// The files that match so far.
+priv struct Matches {
+    cands: Vec<Cand>
+    /// The bounds of each candidate's parts so far, in matching order.
+    parts: Vec<u16>
+}
+
 /// fff averages the scores of a multi-part query after each part. Never decreases when a score
 /// grows, so applied to bounds it gives a bound.
 @inline(always)
@@ -544,6 +555,9 @@ priv fn combine(so_far: u32, next: u32, parts: u32) -> u32 {
 priv struct Pool {
     files: [u32]
     prev: [Cand]
+    prev_parts: [u16]
+    /// Parts matched before this one.
+    done: u64
     parts: u32
 }
 
@@ -557,24 +571,26 @@ priv struct ScanJob {
     len: [u32; 64]
     /// Position in the pool.
     pos: [u32; 64]
-    out: Vec<Cand>
+    out: Matches
 }
 
 priv fn ScanJob.new(needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> ScanJob {
     let scanner = Scanner.new(needle, typos, scoring, lanes)
-    ScanJob { batch: scanner.can_batch(), scanner, queued: [0; 8], at: [0; 64], len: [0; 64], pos: [0; 64], out: [] }
+    ScanJob { batch: scanner.can_batch(), scanner, queued: [0; 8], at: [0; 64], len: [0; 64], pos: [0; 64], out: Matches { cands: [], parts: [] } }
 }
 
 @inline(always)
-priv fn ScanJob.emit(mut j: ScanJob, pool: Pool, k: u64, bound: u32, cuts: u32) {
+priv fn ScanJob.emit(mut j: ScanJob, pool: Pool, k: u64, bound: u32, cuts: u32, prefix: bool) {
     if bound == NO_MATCH { return }
     let guess = std.u32.saturating_sub(bound, 5 * cuts)
     if pool.parts > 0 {
         let before = pool.prev[k]
-        j.out.push(Cand { file: before.file, bound: combine(before.bound.to_u32(), bound, pool.parts).to_u16(), guess: combine(before.guess.to_u32(), guess, pool.parts).to_u16() })
+        for p in k * pool.done..(k + 1) * pool.done { j.out.parts.push(pool.prev_parts[p]) }
+        j.out.cands.push(Cand { file: before.file, bound: combine(before.bound.to_u32(), bound, pool.parts).to_u16(), guess: combine(before.guess.to_u32(), guess, pool.parts).to_u16() })
     } else {
-        j.out.push(Cand { file: if pool.files.len() > 0 { pool.files[k] } else { k.to_u32() }, bound: bound.to_u16(), guess: guess.to_u16() })
+        j.out.cands.push(Cand { file: if pool.files.len() > 0 { pool.files[k] } else { k.to_u32() }, bound: bound.to_u16(), guess: guess.to_u16() })
     }
+    j.out.parts.push(if prefix { bound.to_u16() | STARTS_WITH } else { bound.to_u16() })
 }
 
 priv fn ScanJob.span(mut j: ScanJob, ix: Index, pool: Pool, lo: u64, hi: u64) {
@@ -583,7 +599,7 @@ priv fn ScanJob.span(mut j: ScanJob, ix: Index, pool: Pool, lo: u64, hi: u64) {
         let len = ix.len[fi].to_u64()
         if !j.batch || len == 0 || len > 32 * MAX_CHUNKS {
             let bound = j.scanner.scan(ix.arena, ix.start[fi].to_u64(), len)
-            j.emit(pool, k, bound, j.scanner.cuts())
+            j.emit(pool, k, bound, j.scanner.cuts(), j.scanner.is_prefix())
             continue
         }
         let class = (len - 1) / 32
@@ -603,23 +619,23 @@ priv fn ScanJob.flush(mut j: ScanJob, ix: Index, pool: Pool, class: u64) {
     j.queued[class] = 0
     if count == BATCH {
         j.scanner.scan_batch(ix.arena, j.at[from..from + BATCH], j.len[from..from + BATCH], class + 1)
-        for l in 0..BATCH { j.emit(pool, j.pos[from + l].to_u64(), j.scanner.batch_bound(l), j.scanner.batch_cuts(l)) }
+        for l in 0..BATCH { j.emit(pool, j.pos[from + l].to_u64(), j.scanner.batch_bound(l), j.scanner.batch_cuts(l), j.scanner.batch_is_prefix(l)) }
         return
     }
     for l in from..from + count {
         let bound = j.scanner.scan(ix.arena, j.at[l].to_u64(), j.len[l].to_u64())
-        j.emit(pool, j.pos[l].to_u64(), bound, j.scanner.cuts())
+        j.emit(pool, j.pos[l].to_u64(), bound, j.scanner.cuts(), j.scanner.is_prefix())
     }
 }
 
-priv fn ScanJob.finish(move j: ScanJob, ix: Index, pool: Pool) -> Vec<Cand> {
+priv fn ScanJob.finish(move j: ScanJob, ix: Index, pool: Pool) -> Matches {
     for class in 0..5 { j.flush(ix, pool, class) }
     j.out
 }
 
 /// The files of `pool` that match one needle. Up to `threads` workers claim ranges of 256..2048
 /// candidates as they finish.
-priv fn scan_part(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes, pool: Pool, count: u64, threads: u64) -> Vec<Cand> needs { std.tasks.Tasks } {
+priv fn scan_part(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes, pool: Pool, count: u64, threads: u64) -> Matches needs { std.tasks.Tasks } {
     let workers = std.num.min(std.num.min(threads, std.tasks.Tasks.width()), (count + 1999) / 2000)
     if count <= 2000 || workers <= 1 {
         let j = ScanJob.new(needle, typos, scoring, lanes)
@@ -629,7 +645,7 @@ priv fn scan_part(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: 
     let chunk = std.num.clamp((count + workers * 8 - 1) / (workers * 8), 256, 2048)
     let chunks = (count + chunk - 1) / chunk
     let next = std.sync.Atomic.new(0u64)
-    let found: Vec<Vec<Cand>> = std.tasks.run_workers(workers) { _w =>
+    let found: Vec<Matches> = std.tasks.run_workers(workers) { _w =>
         let j = ScanJob.new(needle, typos, scoring, lanes)
         while true {
             let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -639,9 +655,12 @@ priv fn scan_part(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: 
         ScanJob.finish(move j, ix, pool)
     }
     let total: u64 = 0
-    for i in 0..found.len() { total += found[i].len() }
-    let out: Vec<Cand> = Vec.with_capacity(total)
-    for i in 0..found.len() { out.append_copy(found[i]) }
+    for i in 0..found.len() { total += found[i].cands.len() }
+    let out = Matches { cands: Vec.with_capacity(total), parts: Vec.with_capacity(total * (pool.done + 1)) }
+    for i in 0..found.len() {
+        out.cands.append_copy(found[i].cands)
+        out.parts.append_copy(found[i].parts)
+    }
     out
 }
 
@@ -679,10 +698,10 @@ priv fn Judge.new(q: Query, order: [u64], typos: [u64], swapped: bool, has_sep: 
 
 /// Ranks candidates `lo..hi` except the ones before `seed_end` with a guess of at least
 /// `seed_guess`, which are already in.
-priv fn Judge.rank_span(mut j: Judge, ix: Index, cands: [Cand], lo: u64, hi: u64, seed_end: u64, seed_guess: u32, mut top: TopK) {
+priv fn Judge.rank_span(mut j: Judge, ix: Index, cands: [Cand], bounds: [u16], lo: u64, hi: u64, seed_end: u64, seed_guess: u32, mut top: TopK) {
     for k in lo..hi {
         if k < seed_end && cands[k].guess.to_u32() >= seed_guess { continue }
-        j.rank(ix, cands[k], mut top)
+        j.rank(ix, cands[k], bounds[k * j.matchers.len()..(k + 1) * j.matchers.len()], mut top)
     }
 }
 
@@ -729,7 +748,7 @@ priv fn Judge.in_reach(mut j: Judge, ix: Index, file: u32, mut b: Bonuses, top: 
 
 /// Offers a candidate to `top`, unless a bound on its score shows that it cannot get in.
 /// Smith-Waterman runs only for the parts whose score `probe` does not already know.
-priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, mut top: TopK) {
+priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, bounds: [u16], mut top: TopK) {
     let file = cand.file
     let fi = file.to_u64()
     let start = ix.start[fi].to_u64()
@@ -743,25 +762,34 @@ priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, mut top: TopK) {
 
     j.found.clear()
     for k in 0..parts {
-        let score = if parts == 1 { cand.bound.to_u32() } else { std.num.min(j.scanners[k].scan(ix.arena, start, len), UNBOUNDED) }
-        j.found.push(Probe { score, known: false, end_col: 0, exact: false, score_from: score })
+        let score = bounds[k].to_u32()
+        if (bounds[k] & STARTS_WITH) != 0 && score != UNBOUNDED {
+            j.found.push(j.scanners[k].prefix_match(ix.arena, start, len, bonuses.name_from))
+        } else {
+            j.found.push(Probe { score, known: false, end_col: 0, exact: false, score_from: score })
+        }
     }
-    j.named = j.found[anchor].score
-    if bonuses.name_from >= len { j.named = std.num.min(j.named, j.scanners[anchor].score_past(bonuses.name_from - len)) }
+    j.named = j.found[anchor].score_from
+    if !j.found[anchor].known && ix.fname[fi] > 0 {
+        // the anchor is the whole first part, or the part after a one-byte first part
+        if j.scorer.main.len() >= j.matchers[anchor].needle_len() { j.named = std.num.min(j.named, j.scanners[anchor].score_in_name(bonuses.name_from, len)) }
+        if bonuses.name_from >= len { j.named = std.num.min(j.named, j.scanners[anchor].score_past(bonuses.name_from - len)) }
+    }
     if !j.in_reach(ix, file, mut bonuses, top) { return }
     for step in 0..parts {
         // the anchor first: it settles the filename bonus
         let k = if step == 0 { anchor } else if step == anchor { 0 } else { step }
-        if !j.scanners[k].can_probe(len) { continue }
+        if j.found[k].known || !j.scanners[k].can_probe(len) { continue }
         // no need to tell apart loss levels that are out of reach
         let most = j.found[k].score
         let named = j.named
         let levels: u64 = 0
-        while levels < PROBE_LEVELS {
-            j.found[k].score = std.num.min(most, j.scanners[k].score_at(levels, len))
+        let out: u64 = PROBE_LEVELS + 1
+        while levels + 1 < out {
+            let level = (levels + out) / 2 - 1
+            j.found[k].score = std.num.min(most, j.scanners[k].score_at(level, len))
             if k == anchor && named != NO_MATCH { j.named = std.num.min(named, j.found[k].score) }
-            if !j.in_reach(ix, file, mut bonuses, top) { break }
-            levels += 1
+            if j.in_reach(ix, file, mut bonuses, top) { levels = level + 1 } else { out = level + 1 }
         }
         if levels == 0 { return }
         let p = j.scanners[k].probe(ix.arena, start, len, levels, if k == anchor { bonuses.name_from } else { 0 })
@@ -856,20 +884,21 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         typos.push(if vi > 0 { std.num.min(max_typos, q.parts[valid[vi]].len()) } else { max_typos })
     }
     let none: [Cand; 0] = []
-    let found = scan_part(ix, q.parts[order[0]], typos[0], scoring, o.lanes, Pool { files: work, prev: none, parts: 0 }, wn, o.threads)
+    let found = scan_part(ix, q.parts[order[0]], typos[0], scoring, o.lanes, Pool { files: work, prev: none, prev_parts: [], done: 0, parts: 0 }, wn, o.threads)
     for k in 1..order.len() {
-        if found.len() == 0 { break }
-        let next = scan_part(ix, q.parts[order[k]], typos[k], scoring, o.lanes, Pool { files: [], prev: found, parts: order.len().to_u32() }, found.len(), o.threads)
+        if found.cands.len() == 0 { break }
+        let next = scan_part(ix, q.parts[order[k]], typos[k], scoring, o.lanes, Pool { files: [], prev: found.cands, prev_parts: found.parts, done: k, parts: order.len().to_u32() }, found.cands.len(), o.threads)
         found = next
     }
-    if found.len() == 0 { return empty_result("") }
+    if found.cands.len() == 0 { return empty_result("") }
 
-    let check_filename = !has_sep && found.len() <= 15000
+    let check_filename = !has_sep && found.cands.len() <= 15000
     let main: [u8] = q.parts[0]
     let current: [u8] = o.current_file
     let top = TopK.new(keep)
     let judge = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
-    let cands: [Cand] = found
+    let cands: [Cand] = found.cands
+    let bounds: [u16] = found.parts
     let count = cands.len()
 
     // The files that look best go first, so that the kept hits are nearly final when
@@ -881,7 +910,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         let left = std.num.max(keep * 2, 64)
         while seed_end < count && left > 0 {
             if cands[seed_end].guess.to_u32() >= seed_guess {
-                judge.rank(ix, cands[seed_end], mut top)
+                judge.rank(ix, cands[seed_end], bounds[seed_end * order.len()..(seed_end + 1) * order.len()], mut top)
                 left -= 1
             }
             seed_end += 1
@@ -901,7 +930,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
                 let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
                 if c >= chunks { break }
                 let lo = c * SCORING_CHUNK_SIZE
-                j.rank_span(ix, cands, lo, std.num.min(lo + SCORING_CHUNK_SIZE, count), seed_end, seed_guess, mut local)
+                j.rank_span(ix, cands, bounds, lo, std.num.min(lo + SCORING_CHUNK_SIZE, count), seed_end, seed_guess, mut local)
             }
             TopK.into_items(move local)
         }
@@ -909,7 +938,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             for j in 0..tops[i].len() { top.push(ix, tops[i][j]) }
         }
     } else {
-        judge.rank_span(ix, cands, 0, count, seed_end, seed_guess, mut top)
+        judge.rank_span(ix, cands, bounds, 0, count, seed_end, seed_guess, mut top)
     }
     SearchResult { hits: top.page(ix, o.offset), total_matched: count, unsupported: "" }
 }
