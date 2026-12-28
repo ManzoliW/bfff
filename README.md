@@ -142,7 +142,7 @@ fff's Neovim plugin and MCP server also index the *contents* of all files when t
 
 ### Memory and size
 
-A process that builds the index and runs one file search peaks at **7.4 MB** on VS Code and **14.9 MB** on Linux. fff takes 13.7 and 28.2 MB with the system allocator, 53.2 and 73.2 MB with mimalloc.
+With 4 threads, a process that builds the index and runs one file search peaks at **7.4 MB** on VS Code and **14.9 MB** on Linux. fff takes 13.7 and 28.2 MB with the system allocator, 53.2 and 73.2 MB with mimalloc.
 
 The program is one file of 1.0 MB. The Rust test program is 11.2 MB, but that is not a fair comparison: it includes libgit2, LMDB and the file watcher, for features bfff does not have.
 
@@ -176,7 +176,7 @@ The [Benchmark workflow](./.github/workflows/bench.yml) does the same on GitHub.
 
 [`bench/verify.sh`](./bench/verify.sh) runs both programs on the same inputs and compares their complete output byte for byte. The reference is `bench/fffref`, a small Rust program that calls the real `fff-search` and `neo_frizbee` crates and prints results in the same line format as bfff.
 
-[CI](./.github/workflows/ci.yml) runs it on every pull request, on VS Code 1.151.1 (21,933 files) and Linux 7.4 (96,822 files). GitHub's machine had AVX-512 with VBMI. The same comparison also passes on a laptop with AVX2, where some of fff's scores are different. The third layout, AVX-512 without VBMI, has not been compared on real hardware.
+[CI](./.github/workflows/ci.yml) runs it on every pull request, on VS Code 1.151.1 (21,933 files) and Linux 7.4 (96,822 files). GitHub's machine had AVX-512 with VBMI. On a laptop with AVX2, where some of fff's scores are different, every check also passes on VS Code, and the index and file search checks on Linux. The third layout, AVX-512 without VBMI, has not been compared on real hardware.
 
 | Check | VS Code | Linux |
 |---|---|---|
