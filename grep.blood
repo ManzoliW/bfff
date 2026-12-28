@@ -430,8 +430,7 @@ priv fn has_newline_escape(t: [u8]) -> bool {
 }
 
 priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Constraint>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
-    let total = ix.count()
-    let res = GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: total, unsupported: "" }
+    let res = GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: ix.count(), unsupported: "" }
     if text.len() == 0 { return res }
     if has_newline_escape(text) {
         res.unsupported = "multi-line patterns are not ported"
@@ -472,34 +471,35 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         if res.lines.matches.len() >= page_limit { filled_at = start }
         start += 1
     }
-    // fff's `perform_grep`: growing batches searched in parallel, merged in scan order,
-    // stopping after the file that fills the page
-    let base_chunk = workers * 4
-    let strong = total > 0 && files.len() * 2 < total
-    let max_chunk = if strong { base_chunk * 8 } else { std.num.max(base_chunk * 256, 8192) }
-    let chunk_size = base_chunk
-    while start < files.len() && filled_at == std.u64.MAX {
-        let end = std.num.min(start + chunk_size, files.len())
-        // a worker claims a run of files at a time
-        let run = std.num.clamp((end - start) / (workers * 8), 1, 16)
+    if start < files.len() && filled_at == std.u64.MAX {
+        // Workers claim runs of files in scan order and always finish what they claimed, so the
+        // searched files are a prefix of the list. Once they hold enough matches to fill the
+        // page, nobody claims more. (fff searches growing batches and waits after each one; the
+        // page is the same.)
         let next = std.sync.Atomic.new(start)
+        let found = std.sync.Atomic.new(res.lines.matches.len())
         let parts: Vec<GrepLines> = std.tasks.run_workers(workers) { w =>
             let local = Reader.new(ix)
             let out = GrepLines.new()
-            while true {
+            let run: u64 = 1
+            while found.load(std.sync.Ordering.Relaxed) < page_limit {
                 let at = next.fetch_add(run, std.sync.Ordering.Relaxed)
-                if at >= end { break }
-                for k in at..std.num.min(at + run, end) {
+                if at >= files.len() { break }
+                let before = out.matches.len()
+                for k in at..std.num.min(at + run, files.len()) {
                     search_file(ix, cache, finder, files[k], k.to_u32(), w.to_u32(), o.max_matches_per_file, mut local, mut out)
                 }
+                if out.matches.len() > before { let _ = found.fetch_add(out.matches.len() - before, std.sync.Ordering.Relaxed) }
+                // short runs while the page may still fill, and at the end, so that nobody waits
+                let left = files.len() - std.num.min(at + run, files.len())
+                run = std.num.clamp(std.num.min(at - start, left) / (workers * 8), 1, 16)
             }
             out
         }
-        // the files this batch touched join the content cache for later searches
-        for k in start..end { cache.install(ix, files[k], o.max_file_size, mut reader) }
-        // each worker's matches are in scan order: merge them file by file
+        // the searched files join the content cache for later searches
+        for k in start..std.num.min(next.load(std.sync.Ordering.Relaxed), files.len()) { cache.install(ix, files[k], o.max_file_size, mut reader) }
+        // each worker's matches are in scan order: merge them file by file until the page is full
         let taken: Vec<u64> = Vec.filled(parts.len(), 0)
-        let any = false
         while filled_at == std.u64.MAX {
             let order = std.u64.MAX
             let w: u64 = 0
@@ -514,12 +514,9 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
                 res.lines.adopt(parts[w], parts[w].matches[taken[w]])
                 taken[w] += 1
             }
-            any = true
             res.files_with_matches += 1
             if res.lines.matches.len() >= page_limit { filled_at = order }
         }
-        chunk_size = if strong && any { base_chunk } else { std.num.min(chunk_size * 2, max_chunk) }
-        start = end
     }
     res.searched = if filled_at == std.u64.MAX { files.len() } else { filled_at + 1 }
     res
