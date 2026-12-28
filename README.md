@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/manzoliw/bfff.svg)](https://bloodpkg.org/pkg/manzoliw/bfff/)
+
 <a href="./assets/logo.png"><img alt="bfff" src="./assets/logo.png" width="300"></a>
 
 <p>
