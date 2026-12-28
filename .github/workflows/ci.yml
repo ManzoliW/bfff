@@ -4,6 +4,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -30,6 +31,7 @@ jobs:
       - run: blood build -o bfff-bin
       - name: Smoke test
         run: |
+          [ "$(./bfff-bin --version)" = "bfff $(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)" ]
           ./bfff-bin lanes
           ./bfff-bin find . "serch.blod"
           ./bfff-bin find . "serch.blod" | grep -q "search.blood"
@@ -44,6 +46,17 @@ jobs:
         with:
           name: bfff-linux-x86_64
           path: bfff-bin
+      - name: Pack it as for a release, and try that on older systems
+        run: |
+          bash .github/pack.sh bfff-bin "$RUNNER_TEMP/blood" dist
+          mkdir try && tar -xzf dist/bfff-linux-x86_64.tar.gz -C try
+          for system in ubuntu:22.04 debian:12 almalinux:9; do
+            docker run --rm --network none -v "$PWD:/src:ro" "$system" /src/try/bfff-linux-x86_64/bfff find /src serch.blod | grep "search.blood"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/*
 
   # the complete output must equal fff's, byte for byte
   same-as-fff:

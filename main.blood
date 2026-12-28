@@ -4,6 +4,9 @@ namespace bfff
 // `--queries FILE` speak the line protocol of the Rust reference harness (bench/fffref)
 // so both implementations can be diffed and timed with the same script.
 
+/// The same as in `package.blood`; CI compares them.
+const VERSION: str = "0.4.0"
+
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood
 
@@ -14,6 +17,7 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--content-index | --indexed]
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
+  bfff --version
 
 --limit defaults to 50; 0 means every result. A grep that reaches its limit still finishes the
 file it is in, and shows at most 200 lines per file unless the limit is 0.
@@ -43,6 +47,12 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc,
     if args.len() == 1 && args[0] == "lanes" {
         let line = std.bytes.Bytes.new()
         line.push_str("${Lanes.detect().name()}\n")
+        std.sys.Stdio.write_out(line)?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        let line = std.bytes.Bytes.new()
+        line.push_str("bfff $VERSION\n")
         std.sys.Stdio.write_out(line)?
         return 0
     }
