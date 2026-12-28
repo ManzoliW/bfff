@@ -55,7 +55,7 @@ priv fn Lanes.score_lanes(l: Lanes, use_u8: bool) -> u64 {
 
 /// Bytes the prefilter reads at a time. frizbee pairs the 64-byte prefilter with an AVX-512
 /// scoring kernel only.
-priv fn Lanes.prefilter_lanes(l: Lanes, use_u8: bool) -> u64 {
+fn Lanes.prefilter_lanes(l: Lanes, use_u8: bool) -> u64 {
     match l {
         .Avx512 => 64,
         .Avx512NoVbmi => if use_u8 { 32 } else { 64 },
@@ -154,9 +154,9 @@ pub fn score_fits_in_u8(needle_len: u64, s: Scoring) -> bool {
     max_matrix_score + s.mismatch_penalty.to_u64() <= 255
 }
 
-priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
-priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
-priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 pub fn has_uppercase(needle: [u8]) -> bool {
     for i in 0..needle.len() {
@@ -231,12 +231,12 @@ pub fn Matcher.min_haystack_len(m: Matcher) -> u64 { m.min_haystack_len }
 // ---------------------------------------------------------------------------
 
 @inline(always)
-priv fn first_n(n: u64) -> u64 {
+fn first_n(n: u64) -> u64 {
     if n >= 64 { std.u64.MAX } else { (1 << n) - 1 }
 }
 
 @inline(always)
-priv fn clear_through_lowest(mask: u64, hit: u64) -> u64 {
+fn clear_through_lowest(mask: u64, hit: u64) -> u64 {
     mask & ~(hit ^ std.u64.wrapping_sub(hit, 1))
 }
 
@@ -1302,15 +1302,24 @@ priv fn match_greedy(needle: [u8], flip: [u8], s: Scoring, hay: [u8], base: u64,
 // Matching one haystack
 // ---------------------------------------------------------------------------
 
-pub fn Matcher.match_one(mut m: Matcher, mut x: SwScratch, hay: [u8], base: u64, len: u64, index: u32) -> Option<Match> {
-    if len < m.min_haystack_len { return .None }
-    let w = if m.max_typos != 2 {
+priv fn Matcher.prefilter(mut m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
+    if m.max_typos != 2 {
         prefilter_many_typos(mut m, hay, base, len)
     } else if m.wide_prefilter {
         prefilter_2_typos_64(m, hay, base, len)
     } else {
         prefilter_2_typos_32(m, hay, base, len)
     }
+}
+
+/// Whether `match_one` would return a match.
+pub fn Matcher.accepts(mut m: Matcher, hay: [u8], base: u64, len: u64) -> bool {
+    len >= m.min_haystack_len && m.prefilter(hay, base, len).ok
+}
+
+pub fn Matcher.match_one(mut m: Matcher, mut x: SwScratch, hay: [u8], base: u64, len: u64, index: u32) -> Option<Match> {
+    if len < m.min_haystack_len { return .None }
+    let w = m.prefilter(hay, base, len)
     if !w.ok { return .None }
     let sp = std.u64.saturating_sub(w.start, 1)
     let include_exact = sp == 0 && w.end == len

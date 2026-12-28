@@ -54,7 +54,7 @@ pub struct SearchResult {
 // ---------------------------------------------------------------------------
 
 @inline(always)
-priv fn lower(c: u8) -> u8 {
+fn lower(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 
@@ -170,7 +170,7 @@ pub fn constraints_match(cs: Vec<Constraint>, path: [u8], fname: u64) -> bool {
 
 /// fff's `compare_file_scores`: total desc, then mtime desc, then index order.
 @inline(always)
-priv fn better(ix: Index, a: Hit, b: Hit) -> bool {
+fn better(ix: Index, a: Hit, b: Hit) -> bool {
     if a.total != b.total { return a.total > b.total }
     let ma = ix.mtime[a.file.to_u64()]
     let mb = ix.mtime[b.file.to_u64()]
@@ -184,50 +184,74 @@ priv fn sort_hits(ix: Index, mut v: Vec<Hit>) {
     }
 }
 
-/// Keeps the best `keep` hits seen so far (unordered) in O(1) amortized per push.
+/// The best `keep` hits seen so far, as a binary heap with the worst of them at the root.
 pub struct TopK {
     priv keep: u64
     priv items: Vec<Hit>
-    priv has_cutoff: bool
-    priv cutoff: Hit
+    /// Only hits better than this are taken (enough others already beat the rest).
+    priv floor: Option<Hit>
 }
 
 priv fn zero_hit() -> Hit {
     Hit { file: 0, total: 0, base: 0, filename_bonus: 0, distance_penalty: 0, current_file_penalty: 0, path_alignment_bonus: 0, match_type: .Frecency }
 }
 
+/// `keep` is at most the number of candidates.
 pub fn TopK.new(keep: u64) -> TopK {
-    TopK { keep, items: Vec.with_capacity(keep * 2 + 1), has_cutoff: false, cutoff: zero_hit() }
+    TopK { keep, items: Vec.with_capacity(std.num.min(keep, 1024)), floor: .None }
 }
 
-priv fn TopK.shrink(mut t: TopK, ix: Index) {
-    if t.items.len() <= t.keep { return }
-    sort_hits(ix, mut t.items)
-    t.items.truncate(t.keep)
-    t.cutoff = t.items[t.keep - 1]
-    t.has_cutoff = true
-}
-
+/// Whether a hit with this total could still be kept.
 @inline(always)
+pub fn TopK.admits(t: TopK, ix: Index, file: u32, total: i64) -> bool {
+    let h = zero_hit()
+    h.file = file
+    h.total = total
+    if t.floor is .Some(f) && !better(ix, h, f) { return false }
+    if t.items.len() < t.keep { return true }
+    t.keep > 0 && better(ix, h, t.items[0])
+}
+
+/// The worst kept hit, if there is no room for more.
+priv fn TopK.worst_kept(t: TopK) -> Option<Hit> {
+    if t.keep > 0 && t.items.len() == t.keep { .Some(t.items[0]) } else { .None }
+}
+
 pub fn TopK.push(mut t: TopK, ix: Index, h: Hit) {
-    if t.keep == 0 { return }
-    if t.has_cutoff && !better(ix, h, t.cutoff) { return }
-    t.items.push(h)
-    if t.items.len() >= t.keep * 2 { t.shrink(ix) }
+    if t.floor is .Some(f) && !better(ix, h, f) { return }
+    if t.items.len() < t.keep {
+        t.items.push(h)
+        let k = t.items.len() - 1
+        while k > 0 {
+            let up = (k - 1) / 2
+            if !better(ix, t.items[up], h) { break }
+            t.items[k] = t.items[up]
+            k = up
+        }
+        t.items[k] = h
+        return
+    }
+    if t.keep == 0 || !better(ix, h, t.items[0]) { return }
+    let n = t.items.len()
+    let k: u64 = 0
+    while true {
+        let child = 2 * k + 1
+        if child >= n { break }
+        if child + 1 < n && better(ix, t.items[child], t.items[child + 1]) { child += 1 }
+        if !better(ix, h, t.items[child]) { break }
+        t.items[k] = t.items[child]
+        k = child
+    }
+    t.items[k] = h
 }
 
 pub fn TopK.into_items(move t: TopK) -> Vec<Hit> { t.items }
 
-/// The page `[offset, offset + limit)` of the best hits, best first.
-priv fn TopK.page(mut t: TopK, ix: Index, offset: u64, limit: u64) -> Vec<Hit> {
+/// The kept hits from position `offset` on, best first.
+fn TopK.page(mut t: TopK, ix: Index, offset: u64) -> Vec<Hit> {
     sort_hits(ix, mut t.items)
     let out: Vec<Hit> = []
-    let end = std.num.min(t.items.len(), offset + limit)
-    let i = offset
-    while i < end {
-        out.push(t.items[i])
-        i += 1
-    }
+    for i in std.num.min(offset, t.items.len())..t.items.len() { out.push(t.items[i]) }
     out
 }
 
@@ -321,6 +345,7 @@ pub struct Scorer {
     priv current: Vec<u8>
     priv distance: Distance
     priv fname_matcher: Matcher
+    priv name_scanner: Scanner
     priv scratch: SwScratch
     priv last_dir_start: u64
     priv last_dir_len: u64
@@ -336,10 +361,68 @@ pub fn Scorer.new(main: [u8], has_sep: bool, check_filename: bool, current: [u8]
         current: std.slice.to_vec(current),
         distance: Distance.new(current),
         fname_matcher: Matcher.new(main, max_typos, scoring, lanes),
+        name_scanner: Scanner.new(main, max_typos, scoring, lanes),
         scratch: SwScratch.new(),
         last_dir_start: std.u64.MAX,
         last_dir_len: 0,
         last_penalty: 0,
+    }
+}
+
+/// What `Scorer.score` can add to a file's path score at most. Every bonus grows with the path
+/// score; the distance and current-file penalties only subtract.
+@derive(Copy)
+priv struct Bonuses {
+    /// Percent of the query that the path ends with, 0 when too little to count.
+    coverage: i64
+    /// The path match may end in the filename (full filename bonus), be the whole filename,
+    /// or leave it to the filename's own match, with a quality of at most `quality` in `scale`.
+    in_name: bool
+    whole_name: bool
+    quality: i64
+    scale: i64
+    entry_point: bool
+}
+
+priv fn Bonuses.total(b: Bonuses, base: i64) -> i64 {
+    let full = std.num.min(base / 6, 30)
+    let name = if b.in_name { full } else if b.quality > 0 { full * b.quality / b.scale } else { 0 }
+    if b.whole_name { name = std.num.max(name, base / 5 * 2) }
+    if b.entry_point { name = std.num.max(name, base * 5 / 100) }
+    base + name + base * b.coverage / 100
+}
+
+/// Percent of the query that a path ends with, as far as fff counts it.
+priv fn Scorer.coverage(sc: Scorer, path: [u8]) -> i64 {
+    if !sc.has_sep || sc.main.len() <= 10 { return 0 }
+    let common = common_suffix_len_ignore_case(path, sc.main)
+    if common <= 10 { return 0 }
+    let coverage = common * 100 / sc.main.len()
+    if coverage >= 30 { coverage.to_i64() } else { 0 }
+}
+
+/// Bonuses any path of this shape could get, without looking at its filename.
+priv fn Scorer.loose_bonuses(sc: Scorer, ix: Index, file: u32) -> Bonuses {
+    let fi = file.to_u64()
+    let start = ix.start[fi].to_u64()
+    let name_len = ix.len[fi].to_u64() - ix.fname[fi].to_u64()
+    Bonuses { coverage: sc.coverage(ix.arena[start..start + ix.len[fi].to_u64()]), in_name: true, whole_name: name_len == sc.main.len(), quality: 0, scale: 1, entry_point: name_len >= 5 && name_len <= 11 }
+}
+
+priv fn Scorer.tighten(mut sc: Scorer, ix: Index, file: u32, mut b: Bonuses) {
+    let fi = file.to_u64()
+    let needle_len = sc.main.len()
+    let start = ix.start[fi].to_u64() + ix.fname[fi].to_u64()
+    let name_len = ix.len[fi].to_u64() - ix.fname[fi].to_u64()
+    b.entry_point = b.entry_point && is_special_entry_point_file(ix.arena[start..start + name_len])
+    // a path match counts as a filename match when it ends at least a needle's length into it
+    b.in_name = name_len >= needle_len
+    if !b.in_name && sc.check_filename {
+        let name_score = sc.name_scanner.scan(ix.arena, start, name_len)
+        if name_score != NO_MATCH {
+            b.scale = std.num.min(needle_len, 65535).to_i64() * 16
+            b.quality = std.num.min(name_score.to_i64(), b.scale)
+        }
     }
 }
 
@@ -408,14 +491,7 @@ pub fn Scorer.score(mut sc: Scorer, ix: Index, pm: Match) -> Hit {
         current_file_penalty = 0 - base / 4
     }
 
-    let path_alignment_bonus: i64 = 0
-    if sc.has_sep && needle_len > 10 {
-        let common = common_suffix_len_ignore_case(path, sc.main)
-        if common > 10 {
-            let coverage = common * 100 / needle_len
-            if coverage >= 30 { path_alignment_bonus = base * coverage.to_i64() / 100 }
-        }
-    }
+    let path_alignment_bonus = base * sc.coverage(path) / 100
 
     let match_type: MatchType = if is_exact_filename { .ExactFilename } else if is_filename_match { .FuzzyFilename } else if pm.exact { .ExactPath } else { .FuzzyPath }
     Hit {
@@ -449,54 +525,168 @@ pub fn fff_scoring(has_upper: bool) -> Scoring {
     s
 }
 
-/// Matches candidates `lo..hi` against one needle. Candidate `k` is file `k` when `all`,
-/// else file `ids[k]`. The emitted `index` is the file id, or `k` itself when `by_pos`.
-priv fn match_span(ix: Index, mut m: Matcher, mut x: SwScratch, all: bool, ids: [u32], by_pos: bool, lo: u64, hi: u64, mut out: Vec<Match>) {
-    let min_len = m.min_haystack_len()
-    for k in lo..hi {
-        let fi: u64 = if all { k } else { ids[k].to_u64() }
-        let len = ix.len[fi].to_u64()
-        if len < min_len { continue }
-        let tag: u32 = if by_pos { k.to_u32() } else { fi.to_u32() }
-        if m.match_one(mut x, ix.arena, ix.start[fi].to_u64(), len, tag) is .Some(hit) {
-            out.push(hit)
-        }
-    }
+/// A file that matches every query part so far, with an upper bound on its path score.
+@derive(Copy)
+priv struct Cand {
+    file: u32
+    bound: u32
 }
 
-/// fff's `match_path_range`: one needle over `count` candidates, on up to `threads`
-/// workers that claim ranges of 256..2048 candidates as they finish.
-priv fn match_range(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes, all: bool, ids: [u32], by_pos: bool, count: u64, threads: u64) -> Vec<Match> needs { std.tasks.Tasks } {
+/// fff averages the scores of a multi-part query after each part. Never decreases when a score
+/// grows, so applied to bounds it gives a bound.
+@inline(always)
+priv fn combine(so_far: u32, next: u32, parts: u32) -> u32 {
+    std.num.min((so_far + next) / parts, 65535)
+}
+
+/// The files that match one needle: out of the whole index (`all`), out of `files`, or, for the
+/// later parts of a query, out of the `prev` survivors (`parts > 0`). Up to `threads` workers
+/// claim ranges of 256..2048 candidates as they finish.
+priv fn scan_part(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes, all: bool, files: [u32], prev: [Cand], parts: u32, count: u64, threads: u64) -> Vec<Cand> needs { std.tasks.Tasks } {
     let workers = std.num.min(std.num.min(threads, std.tasks.Tasks.width()), (count + 1999) / 2000)
     if count <= 2000 || workers <= 1 {
-        let m = Matcher.new(needle, typos, scoring, lanes)
-        let x = SwScratch.new()
-        let out: Vec<Match> = []
-        match_span(ix, mut m, mut x, all, ids, by_pos, 0, count, mut out)
+        let s = Scanner.new(needle, typos, scoring, lanes)
+        let out: Vec<Cand> = []
+        scan_span(ix, mut s, all, files, prev, parts, 0, count, mut out)
         return out
     }
     let chunk = std.num.clamp((count + workers * 8 - 1) / (workers * 8), 256, 2048)
     let chunks = (count + chunk - 1) / chunk
     let next = std.sync.Atomic.new(0u64)
-    let parts: Vec<Vec<Match>> = std.tasks.run_workers(workers) { _w =>
-        let m = Matcher.new(needle, typos, scoring, lanes)
-        let x = SwScratch.new()
-        let out: Vec<Match> = []
+    let found: Vec<Vec<Cand>> = std.tasks.run_workers(workers) { _w =>
+        let s = Scanner.new(needle, typos, scoring, lanes)
+        let out: Vec<Cand> = []
         while true {
             let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if c >= chunks { break }
-            let lo = c * chunk
-            match_span(ix, mut m, mut x, all, ids, by_pos, lo, std.num.min(lo + chunk, count), mut out)
+            scan_span(ix, mut s, all, files, prev, parts, c * chunk, std.num.min(c * chunk + chunk, count), mut out)
         }
         out
     }
     let total: u64 = 0
-    for i in 0..parts.len() { total += parts[i].len() }
-    let out: Vec<Match> = Vec.with_capacity(total)
-    for i in 0..parts.len() {
-        out.append_copy(parts[i])
-    }
+    for i in 0..found.len() { total += found[i].len() }
+    let out: Vec<Cand> = Vec.with_capacity(total)
+    for i in 0..found.len() { out.append_copy(found[i]) }
     out
+}
+
+priv fn scan_span(ix: Index, mut s: Scanner, all: bool, files: [u32], prev: [Cand], parts: u32, lo: u64, hi: u64, mut out: Vec<Cand>) {
+    for k in lo..hi {
+        let file: u32 = if parts > 0 { prev[k].file } else if all { k.to_u32() } else { files[k] }
+        let fi = file.to_u64()
+        let bound = s.scan(ix.arena, ix.start[fi].to_u64(), ix.len[fi].to_u64())
+        if bound == NO_MATCH { continue }
+        out.push(Cand { file, bound: if parts > 0 { combine(prev[k].bound, bound, parts) } else { bound } })
+    }
+}
+
+/// Everything needed to score one candidate exactly as fff does.
+priv struct Judge {
+    /// One per query part, in matching order.
+    matchers: Vec<Matcher>
+    scanners: Vec<Scanner>
+    found: Vec<Probe>
+    scratch: SwScratch
+    scorer: Scorer
+    /// The second part ran first, so filename checks use the first part's end column.
+    swapped: bool
+}
+
+priv fn Judge.new(q: Query, order: [u64], typos: [u64], swapped: bool, has_sep: bool, check_filename: bool, current: str, max_typos: u64, scoring: Scoring, lanes: Lanes) -> Judge {
+    let matchers: Vec<Matcher> = []
+    let scanners: Vec<Scanner> = []
+    for k in 0..order.len() {
+        matchers.push(Matcher.new(q.parts[order[k]], typos[k], scoring, lanes))
+        scanners.push(Scanner.new(q.parts[order[k]], typos[k], scoring, lanes))
+    }
+    Judge {
+        matchers,
+        scanners,
+        found: [],
+        scratch: SwScratch.new(),
+        scorer: Scorer.new(q.parts[0], has_sep, check_filename, current, max_typos, scoring, lanes),
+        swapped,
+    }
+}
+
+/// Ranks candidates `lo..hi` except the ones before `seed_end` with a bound of at least
+/// `seed_bound`, which are already in.
+priv fn Judge.rank_span(mut j: Judge, ix: Index, cands: [Cand], lo: u64, hi: u64, seed_end: u64, seed_bound: u32, mut top: TopK) {
+    for k in lo..hi {
+        if k < seed_end && cands[k].bound >= seed_bound { continue }
+        j.rank(ix, cands[k], mut top)
+    }
+}
+
+/// The highest bound that at least `keep` candidates reach (bounds past 1023 count as 1023).
+priv fn bound_reached_by(cands: [Cand], keep: u64) -> u32 {
+    let hist: [u32; 1024] = [0; 1024]
+    for k in 0..cands.len() { hist[std.num.min(cands[k].bound, 1023).to_u64()] += 1 }
+    let b: u64 = 1023
+    let seen = hist[b].to_u64()
+    while b > 0 && seen < keep {
+        b -= 1
+        seen += hist[b].to_u64()
+    }
+    b.to_u32()
+}
+
+/// Whether a candidate can still get into `top` with the part scores in `found`.
+priv fn Judge.in_reach(j: Judge, ix: Index, file: u32, b: Bonuses, top: TopK) -> bool {
+    let score = j.found[0].score
+    for k in 1..j.found.len() { score = combine(score, j.found[k].score, j.found.len().to_u32()) }
+    top.admits(ix, file, b.total(score.to_i64()))
+}
+
+/// Offers a candidate to `top`, unless a bound on its score shows that it cannot get in.
+/// Smith-Waterman runs only for the parts whose score `probe` does not already know.
+priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, mut top: TopK) {
+    let file = cand.file
+    let fi = file.to_u64()
+    let start = ix.start[fi].to_u64()
+    let len = ix.len[fi].to_u64()
+    let parts = j.matchers.len()
+
+    let bonuses = j.scorer.loose_bonuses(ix, file)
+    if !top.admits(ix, file, bonuses.total(cand.bound.to_i64())) { return }
+    j.scorer.tighten(ix, file, mut bonuses)
+    if !top.admits(ix, file, bonuses.total(cand.bound.to_i64())) { return }
+
+    j.found.clear()
+    for k in 0..parts { j.found.push(Probe { score: j.scanners[k].score_at(0, len), known: false, end_col: 0, exact: false }) }
+    for k in 0..parts {
+        if !j.scanners[k].can_probe(len) {
+            j.found[k].score = std.num.min(j.scanners[k].scan(ix.arena, start, len), UNBOUNDED)
+            continue
+        }
+        // no need to tell apart loss levels that are out of reach
+        let levels: u64 = 0
+        while levels < PROBE_LEVELS {
+            j.found[k].score = j.scanners[k].score_at(levels, len)
+            if !j.in_reach(ix, file, bonuses, top) { break }
+            levels += 1
+        }
+        if levels == 0 { return }
+        j.found[k] = j.scanners[k].probe(ix.arena, start, len, levels)
+        if !j.in_reach(ix, file, bonuses, top) { return }
+    }
+
+    let acc = Match { index: file, score: 0, end_col: 0, exact: false }
+    for k in 0..parts {
+        let p = j.found[k]
+        let m = Match { index: file, score: std.num.min(p.score, 65535).to_u16(), end_col: p.end_col, exact: p.exact }
+        if !p.known {
+            if j.matchers[k].match_one(mut j.scratch, ix.arena, start, len, file) is .Some(scored) { m = scored } else { return }
+        }
+        if k == 0 {
+            acc = m
+        } else {
+            acc.score = combine(acc.score.to_u32(), m.score.to_u32(), parts.to_u32()).to_u16()
+            if j.swapped { acc.end_col = m.end_col }
+            acc.exact = acc.exact && m.exact
+        }
+    }
+    top.push(ix, j.scorer.score(ix, acc))
 }
 
 priv fn empty_result(msg: str) -> SearchResult {
@@ -519,8 +709,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         if work.len() == 0 { return empty_result("") }
     }
     let wn = if all { n } else { work.len() }
-    let keep = if o.limit == 0 { wn } else { std.u64.saturating_add(o.offset, o.limit) }
-    let limit = if o.limit == 0 { wn } else { o.limit }
+    let keep = if o.limit == 0 { wn } else { std.num.min(std.u64.saturating_add(o.offset, o.limit), wn) }
 
     let fuzzy = (q.is_parts && q.parts.len() > 0) || (!q.is_parts && q.parts.len() == 1 && q.parts[0].len() >= 2)
     if !fuzzy {
@@ -532,7 +721,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             h.file = fi
             top.push(ix, h)
         }
-        return SearchResult { hits: top.page(ix, o.offset, limit), total_matched: wn, unsupported: "" }
+        return SearchResult { hits: top.page(ix, o.offset), total_matched: wn, unsupported: "" }
     }
 
     let has_upper = false
@@ -557,54 +746,61 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     let first: u64 = if reverse_pair { 1 } else { 0 }
     let first_typos = if reverse_pair { std.num.min(max_typos, q.parts[valid[1]].len()) } else { max_typos }
 
-    let matches = match_range(ix, q.parts[valid[first]], first_typos, scoring, o.lanes, all, work, false, wn, o.threads)
-
-    if valid.len() > 1 {
-        let total_parts = valid.len().to_u32()
-        for vi in 0..valid.len() {
-            if vi == first { continue }
-            let part: [u8] = q.parts[valid[vi]]
-            let typos = if vi > 0 { std.num.min(max_typos, part.len()) } else { max_typos }
-            // match only the survivors of the previous round, addressed by position
-            let ids: Vec<u32> = Vec.with_capacity(matches.len())
-            for j in 0..matches.len() { ids.push(matches[j].index) }
-            let sub = match_range(ix, part, typos, scoring, o.lanes, false, ids, true, ids.len(), o.threads)
-            if sub.len() == 0 { return empty_result("") }
-            let next: Vec<Match> = Vec.with_capacity(sub.len())
-            for j in 0..sub.len() {
-                let sm = sub[j]
-                let prev = matches[sm.index.to_u64()]
-                let avg = (prev.score.to_u32() + sm.score.to_u32()) / total_parts
-                next.push(Match {
-                    index: prev.index,
-                    score: std.num.min(avg, 65535).to_u16(),
-                    end_col: if reverse_pair { sm.end_col } else { prev.end_col },
-                    exact: prev.exact && sm.exact,
-                })
-            }
-            matches = next
-        }
+    // the parts in fff's order: the longer of two parts goes first
+    let order: Vec<u64> = [valid[first]]
+    let typos: Vec<u64> = [first_typos]
+    for vi in 0..valid.len() {
+        if vi == first { continue }
+        order.push(valid[vi])
+        typos.push(if vi > 0 { std.num.min(max_typos, q.parts[valid[vi]].len()) } else { max_typos })
     }
+    let none: [Cand; 0] = []
+    let found = scan_part(ix, q.parts[order[0]], typos[0], scoring, o.lanes, all, work, none, 0, wn, o.threads)
+    for k in 1..order.len() {
+        if found.len() == 0 { break }
+        let next = scan_part(ix, q.parts[order[k]], typos[k], scoring, o.lanes, false, [], found, order.len().to_u32(), found.len(), o.threads)
+        found = next
+    }
+    if found.len() == 0 { return empty_result("") }
 
-    let check_filename = !has_sep && matches.len() <= 15000
+    let check_filename = !has_sep && found.len() <= 15000
     let main: [u8] = q.parts[0]
     let current: [u8] = o.current_file
     let top = TopK.new(keep)
+    let judge = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
+    let cands: [Cand] = found
+    let count = cands.len()
+
+    // The files with the highest bounds go first, so that the kept hits are nearly final when
+    // the rest are looked at and most of those fail `admits` without being scored.
+    let seed_bound: u32 = NO_MATCH
+    let seed_end: u64 = 0
+    if keep < count {
+        seed_bound = bound_reached_by(cands, keep)
+        let left = std.num.max(keep * 2, 64)
+        while seed_end < count && left > 0 {
+            if cands[seed_end].bound >= seed_bound {
+                judge.rank(ix, cands[seed_end], mut top)
+                left -= 1
+            }
+            seed_end += 1
+        }
+    }
+
     let workers = std.num.min(o.threads, std.tasks.Tasks.width())
-    if matches.len() >= PARALLEL_SCORING_MIN_MATCHES && workers > 1 {
-        let chunks = (matches.len() + SCORING_CHUNK_SIZE - 1) / SCORING_CHUNK_SIZE
+    if count >= PARALLEL_SCORING_MIN_MATCHES && workers > 1 {
+        let chunks = (count + SCORING_CHUNK_SIZE - 1) / SCORING_CHUNK_SIZE
         let next = std.sync.Atomic.new(0u64)
-        let found: [Match] = matches
+        let floor = top.worst_kept()
         let tops: Vec<Vec<Hit>> = std.tasks.run_workers(workers) { _w =>
-            let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring, o.lanes)
+            let j = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
             let local = TopK.new(keep)
+            local.floor = floor
             while true {
                 let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
                 if c >= chunks { break }
                 let lo = c * SCORING_CHUNK_SIZE
-                for j in lo..std.num.min(lo + SCORING_CHUNK_SIZE, found.len()) {
-                    local.push(ix, scorer.score(ix, found[j]))
-                }
+                j.rank_span(ix, cands, lo, std.num.min(lo + SCORING_CHUNK_SIZE, count), seed_end, seed_bound, mut local)
             }
             TopK.into_items(move local)
         }
@@ -612,10 +808,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             for j in 0..tops[i].len() { top.push(ix, tops[i][j]) }
         }
     } else {
-        let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring, o.lanes)
-        for j in 0..matches.len() {
-            top.push(ix, scorer.score(ix, matches[j]))
-        }
+        judge.rank_span(ix, cands, 0, count, seed_end, seed_bound, mut top)
     }
-    SearchResult { hits: top.page(ix, o.offset, limit), total_matched: matches.len(), unsupported: "" }
+    SearchResult { hits: top.page(ix, o.offset), total_matched: count, unsupported: "" }
 }

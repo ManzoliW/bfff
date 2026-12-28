@@ -104,6 +104,136 @@ test "SIMD kernels agree with the scalar lane model on generated paths" (seed: u
     }
 }
 
+/// The scanner's decision is the prefilter's, its bounds are never below the score, and a
+/// result `probe` calls known is the matcher's.
+priv fn scan_agrees(needle: [u8], hay: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> bool {
+    let buf = std.slice.to_vec(hay)
+    for i in 0..ARENA_PAD { buf.push(needle[i % needle.len()]) }
+    let s = Scanner.new(needle, typos, scoring, lanes)
+    let bound = s.scan(buf, 0, hay.len())
+    let m = Matcher.new(needle, typos, scoring, lanes)
+    let x = SwScratch.new()
+    if m.match_one(mut x, buf, 0, hay.len(), 0) is .Some(hit) {
+        if bound == NO_MATCH || bound < hit.score.to_u32() { return false }
+        if s.can_probe(hay.len()) {
+            for levels in 0..PROBE_LEVELS + 1 {
+                let p = s.probe(buf, 0, hay.len(), levels)
+                if p.score < hit.score.to_u32() { return false }
+                if p.known && !(p.score == hit.score.to_u32() && p.end_col == hit.end_col && p.exact == hit.exact) { return false }
+            }
+        }
+        true
+    } else {
+        bound == NO_MATCH
+    }
+}
+
+test "top-k pruning: the scan accepts what the prefilter accepts and bounds the score" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bytes: [u8] = "abcdefgABCDEFG012/_-. zZ"
+    let words: [str; 16] = ["src", "Editor", "vs", "workbench", "a", "chat", "Service", "x86", "net", "I", "main", "B2", "test", "é", "index", "Impl"]
+    let seps: [str; 7] = ["/", "", "", "_", "-", ".", "//"]
+    for round in 0..200 {
+        let hay: Vec<u8> = []
+        let needle: Vec<u8> = []
+        let alphabet = 2 + rng.below(bytes.len() - 2)
+        let keep = 1 + rng.below(6)
+        let want = 2 + rng.below(if rng.below(8) == 0 { 60 } else { 18 })
+        if rng.below(2) == 0 {
+            // words with separators and camel case; the needle keeps runs of adjacent bytes
+            for i in 0..1 + rng.below(24) {
+                hay.push_bytes(words[rng.below(words.len())])
+                hay.push_bytes(seps[rng.below(seps.len())])
+            }
+            let i = rng.below(hay.len())
+            while i < hay.len() && needle.len() < want {
+                if hay[i] < 128 { needle.push(hay[i]) }
+                i += if rng.below(keep) == 0 { 1 + rng.below(9) } else { 1 }
+            }
+        } else {
+            for i in 0..rng.below(if rng.below(6) == 0 { 300 } else { 90 }) { hay.push(bytes[rng.below(alphabet)]) }
+            for i in 0..hay.len() {
+                if needle.len() < want && rng.below(keep) == 0 { needle.push(hay[i]) }
+            }
+        }
+        while needle.len() < 2 { needle.push(bytes[rng.below(alphabet)]) }
+        // typos: replace, drop or swap a few bytes
+        for i in 0..rng.below(5) {
+            let at = rng.below(needle.len())
+            let what = rng.below(3)
+            if what == 0 { needle[at] = bytes[rng.below(bytes.len())] } else if what == 1 && needle.len() > 2 { let _gone = needle.remove(at)? } else if at > 0 {
+                let c = needle[at]
+                needle[at] = needle[at - 1]
+                needle[at - 1] = c
+            }
+        }
+        if rng.below(2) == 0 {
+            for i in 0..needle.len() { needle[i] = if needle[i] >= 'A' && needle[i] <= 'Z' { needle[i] + 32 } else { needle[i] } }
+        }
+        let typos = 2 + rng.below(5) * rng.below(2)
+        // another part of the query can switch the case bonuses on for a lower-case needle
+        let scoring = fff_scoring(has_uppercase(needle) || rng.below(3) == 0)
+        for l in 0..ALL_LANES.len() { assert scan_agrees(needle, hay, typos, scoring, ALL_LANES[l]) }
+    }
+}
+
+test "top-k pruning: cases random paths rarely reach" {
+    for l in 0..ALL_LANES.len() {
+        for upper in 0..2 {
+            let scoring = fff_scoring(upper == 1)
+            // whether this path passes depends on the prefilter's chunk width
+            assert scan_agrees("adegcgfd", "c--zb---------------d-----x--eafff-de---yc-c-f--gafeac--b", 2, scoring, ALL_LANES[l])
+            // same length, different case: the whole path matches, but not exactly
+            assert scan_agrees("readme.md", "README.md", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("readme.md", "readme.md", 2, scoring, ALL_LANES[l])
+            // the same occurrence twice: the first one gives the end column
+            assert scan_agrees("chat", "src/chat/chat.ts", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("a", "a", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("ab", "", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("abc", "", 2, scoring, ALL_LANES[l])
+        }
+    }
+}
+
+priv fn index_with_mtimes(mtimes: [u64]) -> Index {
+    let n = mtimes.len()
+    Index { root: "", root_os: std.path.OsPath.from_str(""), git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), by_mtime: [] }
+}
+
+test "the kept hits are the best ones, in any order of arrival" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let ix = index_with_mtimes([3, 1, 2, 2, 1, 3, 0, 9, 9, 4, 4, 4, 1, 0, 5, 5, 2, 7, 7, 1])
+    for round in 0..50 {
+        let hits: Vec<Hit> = []
+        for f in 0..20 {
+            hits.push(Hit { file: f.to_u32(), total: rng.below(4).to_i64(), base: 0, filename_bonus: 0, distance_penalty: 0, current_file_penalty: 0, path_alignment_bonus: 0, match_type: .Frecency })
+        }
+        for i in 0..20 {
+            let j = i + rng.below(20 - i)
+            let t = hits[i]
+            hits[i] = hits[j]
+            hits[j] = t
+        }
+        let keep = 1 + rng.below(22)
+        let top = TopK.new(keep)
+        let refused: Vec<u32> = []
+        for i in 0..20 {
+            if !top.admits(ix, hits[i].file, hits[i].total) { refused.push(hits[i].file) }
+            top.push(ix, hits[i])
+        }
+        let got = top.page(ix, 0)
+        assert got.len() == std.num.min(keep, 20)
+        // every hit left out is worse than the last one kept, and the kept ones are in order
+        for i in 0..20 {
+            let ahead: u64 = 0
+            for j in 0..20 {
+                if better(ix, hits[j], hits[i]) { ahead += 1 }
+            }
+            if ahead < got.len() { assert got[ahead].file == hits[i].file && !refused.contains(hits[i].file) }
+        }
+    }
+}
+
 test "the 2-typo prefilter follows the chunk width of frizbee's backend" {
     // found by comparing 32- and 64-byte transcriptions of frizbee's prefilter on random input
     let hay = "c--zb---------------d-----x--eafff-de---yc-c-f--gafeac--b"
