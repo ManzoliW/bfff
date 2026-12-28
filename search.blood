@@ -72,20 +72,11 @@ priv fn file_has_extension(name: [u8], ext: [u8]) -> bool {
     name[start] == '.' && eq_ignore_case(name[start + 1..name.len()], ext)
 }
 
-@inline(always)
-priv fn is_boundary(path: [u8], at: u64) -> bool {
-    at >= path.len() || (path[at] & 0xC0) != 0x80
-}
-
 priv fn path_slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        let x = a[i]
-        let y = b[i]
-        let sx = x == '/' || x == '\\'
-        let sy = y == '/' || y == '\\'
-        if sx && sy { continue }
-        if lower(x) != lower(y) { return false }
+        if is_sep(a[i]) && is_sep(b[i]) { continue }
+        if lower(a[i]) != lower(b[i]) { return false }
     }
     true
 }
@@ -93,39 +84,58 @@ priv fn path_slice_eq(a: [u8], b: [u8]) -> bool {
 @inline(always)
 priv fn is_sep(c: u8) -> bool { c == '/' || c == '\\' }
 
-priv fn path_contains_segment(path: [u8], seg: [u8]) -> bool {
+// The two functions below test a path of `len` bytes at `start` of the arena, 32 positions at a
+// time. They look at bytes after the path, which the arena's padding keeps readable, but count
+// no match that does not lie inside it.
+
+@inline(always)
+priv fn seps_at(arena: [u8], at: u64) -> simd<bool, 32> {
+    let x = std.simd.u8x32.load(arena, at)
+    (x == std.simd.u8x32.splat('/')) | (x == std.simd.u8x32.splat('\\'))
+}
+
+/// Whether `seg` is a folder of the path, or several in a row. Both ends are at separators,
+/// so they are never inside a character.
+pub fn path_contains_segment(arena: [u8], start: u64, len: u64, seg: [u8]) -> bool {
     let n = seg.len()
-    if path.len() > n && is_sep(path[n]) && is_boundary(path, n) && path_slice_eq(path[0..n], seg) {
-        return true
-    }
-    if path.len() < n + 2 { return false }
-    let lim = path.len() - (n + 1)
-    for i in 0..lim {
-        if is_sep(path[i]) {
-            let start = i + 1
-            let end = start + n
-            if end < path.len() && is_sep(path[end]) && is_boundary(path, start) && is_boundary(path, end) && path_slice_eq(path[start..end], seg) {
-                return true
-            }
+    if len > n && is_sep(arena[start + n]) && path_slice_eq(arena[start..start + n], seg) { return true }
+    if len < n + 2 { return false }
+    // the separator before the segment
+    let at = start
+    let end = start + len - (n + 1)
+    while at < end {
+        let hits: u32 = (seps_at(arena, at) & seps_at(arena, at + n + 1)).bitmask()
+        if end - at < 32 { hits &= (1u32 << (end - at).to_u32()) - 1 }
+        while hits != 0 {
+            let p = at + hits.trailing_zeros().to_u64() + 1
+            if path_slice_eq(arena[p..p + n], seg) { return true }
+            hits &= hits - 1
         }
+        at += 32
     }
     false
 }
 
-/// ASCII case-insensitive substring search (`needle` is lowered on the fly).
-priv fn contains_ignore_case(hay: [u8], needle: [u8]) -> bool {
+/// ASCII case-insensitive substring search.
+pub fn contains_ignore_case(arena: [u8], start: u64, len: u64, needle: [u8]) -> bool {
     let n = needle.len()
     if n == 0 { return true }
-    if n > hay.len() { return false }
-    for at in 0..(hay.len() - n + 1) {
-        let ok = true
-        for i in 0..n {
-            if lower(hay[at + i]) != lower(needle[i]) {
-                ok = false
-                break
-            }
+    if n > len { return false }
+    let first = lower(needle[0])
+    let last = lower(needle[n - 1])
+    let first_case = std.simd.u8x32.splat(if is_lower(first) { 32 } else { 0 })
+    let last_case = std.simd.u8x32.splat(if is_lower(last) { 32 } else { 0 })
+    let at = start
+    let end = start + len - n + 1
+    while at < end {
+        let hits: u32 = (((std.simd.u8x32.load(arena, at) | first_case) == std.simd.u8x32.splat(first)) & ((std.simd.u8x32.load(arena, at + n - 1) | last_case) == std.simd.u8x32.splat(last))).bitmask()
+        if end - at < 32 { hits &= (1u32 << (end - at).to_u32()) - 1 }
+        while hits != 0 {
+            let p = at + hits.trailing_zeros().to_u64()
+            if eq_ignore_case(arena[p..p + n], needle) { return true }
+            hits &= hits - 1
         }
-        if ok { return true }
+        at += 32
     }
     false
 }
@@ -137,13 +147,15 @@ priv fn first_unsupported(cs: Vec<Constraint>) -> str {
     ""
 }
 
-pub fn constraints_match(cs: Vec<Constraint>, path: [u8], fname: u64) -> bool {
+/// Whether the path of `len` bytes at `start` of the arena, with its file name at `fname`, passes.
+pub fn constraints_match(cs: Vec<Constraint>, arena: [u8], start: u64, len: u64, fname: u64) -> bool {
+    let name = arena[start + fname..start + len]
     let any_ext = false
     let ext_ok = false
     for i in 0..cs.len() {
         if cs[i].kind is .Extension && !cs[i].negate {
             any_ext = true
-            if file_has_extension(path[fname..path.len()], cs[i].text) { ext_ok = true }
+            if file_has_extension(name, cs[i].text) { ext_ok = true }
         }
     }
     if any_ext && !ext_ok { return false }
@@ -151,9 +163,9 @@ pub fn constraints_match(cs: Vec<Constraint>, path: [u8], fname: u64) -> bool {
         let c = cs[i]
         if c.kind is .Extension && !c.negate { continue }
         let raw = match c.kind {
-            .Extension => file_has_extension(path[fname..path.len()], c.text),
-            .PathSegment => path_contains_segment(path, c.text),
-            .Text => contains_ignore_case(path, c.text),
+            .Extension => file_has_extension(name, c.text),
+            .PathSegment => path_contains_segment(arena, start, len, c.text),
+            .Text => contains_ignore_case(arena, start, len, c.text),
             // no repository state in this port: every file has no git status
             .GitStatus => c.text == "clean",
             .FileType => true,
@@ -830,8 +842,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     let work: Vec<u32> = []
     if !all {
         for i in 0..n {
-            let s = ix.start[i].to_u64()
-            if constraints_match(q.constraints, ix.arena[s..s + ix.len[i].to_u64()], ix.fname[i].to_u64()) {
+            if constraints_match(q.constraints, ix.arena, ix.start[i].to_u64(), ix.len[i].to_u64(), ix.fname[i].to_u64()) {
                 work.push(i.to_u32())
             }
         }

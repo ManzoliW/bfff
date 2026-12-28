@@ -235,6 +235,17 @@ priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
 
 // --- reference-harness protocol ---
 
+/// What the timed loops time: a search and, as in the reference harness, freeing its result.
+priv fn search_once(ix: Index, q: Query, o: SearchOptions) needs { std.tasks.Tasks } {
+    let r = search(ix, q, o)
+    let _ = r.hits.len().black_box()
+}
+
+priv fn grep_once(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut reader: Reader) needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = grep(ix, mut cache, q, o, mut reader)
+    let _ = r.lines.matches.len().black_box()
+}
+
 priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let ix = Index.build(f.dir)?
     let text = std.sys.Fs.read_text(f.queries)?
@@ -253,15 +264,11 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         let med: u64 = 0
         let min: u64 = 0
         if f.iters > 0 {
-            for w in 0..3 {
-                let warm = search(ix, q, o)
-                warm.total_matched.black_box()
-            }
+            for w in 0..3 { search_once(ix, q, o) }
             let times: Vec<u64> = Vec.with_capacity(f.iters)
             for it in 0..f.iters {
                 let t0 = std.perf.now_ns()
-                let timed = search(ix, q, o)
-                timed.total_matched.black_box()
+                search_once(ix, q, o)
                 times.push(std.perf.now_ns() - t0)
             }
             let (a, b) = median_min(mut times)
@@ -302,15 +309,11 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         let med: u64 = 0
         let min: u64 = 0
         if f.iters > 0 {
-            for w in 0..2 {
-                let warm = grep(ix, mut cache, q, o, mut reader)
-                warm.searched.black_box()
-            }
+            for w in 0..2 { grep_once(ix, mut cache, q, o, mut reader) }
             let times: Vec<u64> = Vec.with_capacity(f.iters)
             for it in 0..f.iters {
                 let t0 = std.perf.now_ns()
-                let timed = grep(ix, mut cache, q, o, mut reader)
-                timed.searched.black_box()
+                grep_once(ix, mut cache, q, o, mut reader)
                 times.push(std.perf.now_ns() - t0)
             }
             let (a, b) = median_min(mut times)

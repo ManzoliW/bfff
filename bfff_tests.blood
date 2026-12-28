@@ -438,15 +438,62 @@ test "query parser: location suffixes are cut from the fuzzy text" {
     assert Query.parse("file:12", true).parts[0] == "file:12"
 }
 
+/// `path` in an arena where what follows it would match too, if it were looked at.
+priv fn passes(cs: Vec<Constraint>, path: str, fname: u64) -> bool {
+    let arena: Vec<u8> = []
+    arena.push_str("src/")
+    arena.push_bytes(path)
+    for i in 0..ARENA_PAD { arena.push("/test/src/".byte(i % 10)) }
+    constraints_match(cs, arena, 4, path.len(), fname)
+}
+
 test "constraints: extensions, path segments, negation" {
     let cs = Query.parse("*.rs src/ !test", false).constraints
-    assert constraints_match(cs, "crates/src/lib.rs", 11)
-    assert constraints_match(cs, "src/main.RS", 4)
-    assert !constraints_match(cs, "src/main.rsx", 4)
-    assert !constraints_match(cs, "lib/main.rs", 4)
-    assert !constraints_match(cs, "src/tests/a.rs", 10)
+    assert passes(cs, "crates/src/lib.rs", 11)
+    assert passes(cs, "src/main.RS", 4)
+    assert !passes(cs, "src/main.rsx", 4)
+    assert !passes(cs, "lib/main.rs", 4)
+    assert !passes(cs, "src/tests/a.rs", 10)
     let either = Query.parse("*.rs *.toml x", false).constraints
-    assert constraints_match(either, "Cargo.toml", 0) && constraints_match(either, "a.rs", 0) && !constraints_match(either, "a.md", 0)
+    assert passes(either, "Cargo.toml", 0) && passes(either, "a.rs", 0) && !passes(either, "a.md", 0)
+}
+
+test "constraints: the vector filters agree with a plain search, on generated paths" {
+    let alphabet = "aAbB/\\.-é"
+    let rng = std.rand.seeded(7)
+    for round in 0..6000 {
+        let arena: Vec<u8> = []
+        let start = rng.below(9)
+        let len = rng.below(90)
+        for i in 0..start + len + ARENA_PAD + 8 {
+            arena.push(alphabet.byte(rng.below(alphabet.len())))
+        }
+        let n = 1 + rng.below(5)
+        let from = rng.below((start + len + ARENA_PAD))
+        let needle: Vec<u8> = []
+        needle.push_bytes(arena[from..from + n])
+        let inside = false
+        let segment = false
+        for at in start..start + len {
+            if at + n > start + len { break }
+            let same = true
+            let same_path = true
+            for k in 0..n {
+                let x = lower(arena[at + k])
+                let y = lower(needle[k])
+                if x != y {
+                    same = false
+                    if !((x == '/' || x == '\\') && (y == '/' || y == '\\')) { same_path = false }
+                }
+            }
+            if same { inside = true }
+            let before = at == start || arena[at - 1] == '/' || arena[at - 1] == '\\'
+            let after = at + n < start + len && (arena[at + n] == '/' || arena[at + n] == '\\')
+            if same_path && before && after { segment = true }
+        }
+        assert contains_ignore_case(arena, start, len, needle) == inside
+        assert path_contains_segment(arena, start, len, needle) == segment
+    }
 }
 
 test "directory distance: fff's calculate_distance_penalty cases" {

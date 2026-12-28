@@ -479,7 +479,7 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         for k in 0..cache.files.len() {
             let fi = cache.files[k].to_u64()
             if ix.size[fi] > o.max_file_size { continue }
-            if !constraints_match(cs, ix.path(cache.files[k]), ix.fname[fi].to_u64()) { continue }
+            if !constraints_match(cs, ix.arena, ix.start[fi].to_u64(), ix.len[fi].to_u64(), ix.fname[fi].to_u64()) { continue }
             some.push(cache.files[k])
         }
     }
