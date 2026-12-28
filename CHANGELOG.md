@@ -8,9 +8,14 @@ New: a content index, so that a grep reads only the files that can match. The ou
 - `grep --queries FILE --content-index` builds the index in memory for a batch of queries.
 - `index DIR --content-index` prints the size of the index.
 
-Without these options, speed and memory are the same as in 0.2.0. The program grew from 1.03 to 1.10 MB.
+Without these options, grep is as fast as in 0.2.0, and memory is the same. The program grew from 1.03 to 1.11 MB.
 
-Checks: `bench/verify.sh` also compares grep with both kinds of content index to fff, `bench/fuzz_saved.py` changes files and damages indexes behind bfff's back, and `bench/bench.py` measures both programs with a content index.
+Faster, measured on one laptop with VS Code's sources:
+
+- Fuzzy search, about 1.1x: a file whose bound is too low is dropped before anything about it is read, and the scan of eight paths writes through one slice.
+- Building the content index, about 1.25x to 1.3x: the groups of 32 runs are hashed at once.
+
+Checks: the tests give the hot loops a budget of no allocations and no buffer copies, and `blood bench bfff_bench_tests.blood` times them. `bench/verify.sh` also compares grep with both kinds of content index to fff, `bench/fuzz_saved.py` changes files and damages indexes behind bfff's back, and `bench/bench.py` measures both programs with a content index.
 
 ## 0.2.0 - 2026-12-28
 

@@ -180,19 +180,27 @@ pub fn ContentCache.new(ix: Index) -> ContentCache {
 
 priv fn with_budget(ix: Index, max_files: u64, max_bytes: u64) -> ContentCache {
     let n = ix.count()
-    let files: Vec<u32> = Vec.with_capacity(n)
+    // newest first: the age in the high half of the key, the file in the low half
+    let keys: Vec<u64> = Vec.with_capacity(n)
     let largest: u64 = 0
+    let newest: u64 = 0
+    let oldest: u64 = std.u64.MAX
     for i in 0..n {
         if ix.binary[i] || ix.size[i] == 0 || ix.size[i] > MAX_GREP_FILE_SIZE { continue }
-        files.push(i.to_u32())
+        keys.push(i)
         largest = std.num.max(largest, ix.size[i])
+        newest = std.num.max(newest, ix.mtime[i])
+        oldest = std.num.min(oldest, ix.mtime[i])
     }
     let mtime: [u64] = ix.mtime
-    files.sort_unstable_by { a, b =>
-        let ma = mtime[a.to_u64()]
-        let mb = mtime[b.to_u64()]
-        if ma != mb { mb.cmp(ma) } else { a.cmp(b) }
+    if keys.len() == 0 || newest - oldest <= 0xFFFF_FFFF {
+        for k in 0..keys.len() { keys[k] = ((newest - mtime[keys[k]]) << 32) | keys[k] }
+        keys.sort_unstable()
+    } else {
+        keys.sort_unstable_by { a, b => if mtime[a] != mtime[b] { mtime[b].cmp(mtime[a]) } else { a.cmp(b) } }
     }
+    let files: Vec<u32> = Vec.with_capacity(keys.len())
+    for k in 0..keys.len() { files.push((keys[k] & 0xFFFF_FFFF).to_u32()) }
     ContentCache { files, largest, maps: Vec.new_linear(), slot: Vec.filled(n, 0), bytes: 0, max_files, max_bytes, content: Vec.new_linear() }
 }
 

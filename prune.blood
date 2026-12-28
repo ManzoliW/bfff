@@ -493,13 +493,12 @@ priv fn is_zero(x: simd<u32, 8>) -> simd<u32, 8> {
     std.simd.u32x8.select(x == std.simd.u32x8.splat(0), std.simd.u32x8.splat(std.u32.MAX), std.simd.u32x8.splat(0))
 }
 
+/// Fills `wide` for eight paths. It is one slice, looked up once: the innermost loop stores into it.
 @inline(always)
 @overflow(wrap)
-priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], chunks: u64, humps: bool, walk: bool) {
-    let n = s.n
-    let rows = s.distinct.len()
-    let after_row = rows * chunks * BATCH
-    let hump_row = after_row + chunks * BATCH
+priv fn load_batch(distinct: [u8], folded: u64, hay: [u8], at: [u32], len: [u32], chunks: u64, humps: bool, mut wide: [u32]) {
+    let step = chunks * BATCH
+    let rows = distinct.len()
     let fold = std.simd.u8x32.splat(0x20)
     for lane in 0..BATCH {
         let base = at[lane].to_u64()
@@ -509,25 +508,44 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
         for c in 0..chunks {
             let to = c * BATCH + lane
             if c * 32 >= l {
-                for j in 0..rows + 2 { s.wide[j * chunks * BATCH + to] = 0 }
+                for j in 0..rows + 2 {
+                    wide[to] = 0
+                    to += step
+                }
                 continue
             }
             let x = std.simd.u8x32.load_slice(hay, base + c * 32)
             let valid = first_n(l - c * 32).to_u32()
             let f = x | fold
-            for j in 0..s.folded { s.wide[j * chunks * BATCH + to] = (f == std.simd.u8x32.splat(s.distinct[j])).bitmask() & valid }
-            for j in s.folded..rows { s.wide[j * chunks * BATCH + to] = (x == std.simd.u8x32.splat(s.distinct[j])).bitmask() & valid }
+            for j in 0..folded {
+                wide[to] = (f == std.simd.u8x32.splat(distinct[j])).bitmask() & valid
+                to += step
+            }
+            for j in folded..rows {
+                wide[to] = (x == std.simd.u8x32.splat(distinct[j])).bitmask() & valid
+                to += step
+            }
             let word = (std.simd.u8x32.in_range(f, 'a', 'z') | std.simd.u8x32.in_range(x, '0', '9') | (x > 127)).bitmask()
-            s.wide[after_row + to] = ((~word << 1) | prev_delim) & word & valid
+            wide[to] = ((~word << 1) | prev_delim) & word & valid
             prev_delim = ~word >> 31
             if humps {
                 let lowers = std.simd.u8x32.in_range(x, 'a', 'z').bitmask()
                 let uppers = std.simd.u8x32.in_range(x, 'A', 'Z').bitmask()
-                s.wide[hump_row + to] = ((lowers << 1) | prev_lower) & uppers & valid
+                wide[to + step] = ((lowers << 1) | prev_lower) & uppers & valid
                 prev_lower = lowers >> 31
             }
         }
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], chunks: u64, humps: bool, walk: bool) {
+    let n = s.n
+    let after_row = s.distinct.len() * chunks * BATCH
+    let hump_row = after_row + chunks * BATCH
+    load_batch(s.distinct, s.folded, hay, at, len, chunks, humps, mut s.wide.slice_mut(0, hump_row + chunks * BATCH))
+    let wide: [u32] = s.wide
 
     let zero = std.simd.u32x8.splat(0)
     let ones = std.simd.u32x8.splat(std.u32.MAX)
@@ -565,8 +583,8 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
         let shift_carry = zero
         let piece_carry = zero
         for c in 0..chunks {
-            let o = std.simd.u32x8.load_slice(s.wide, row + c * BATCH)
-            let bonus = std.simd.u32x8.load_slice(s.wide, after_row + c * BATCH)
+            let o = std.simd.u32x8.load_slice(wide, row + c * BATCH)
+            let bonus = std.simd.u32x8.load_slice(wide, after_row + c * BATCH)
             let x = v[c]
             let u = x & o
             let part = x + u
@@ -587,7 +605,7 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
             if walk { reached = reached | (o & ahead[c]) }
             any_delim = any_delim | (o & bonus)
             if humps {
-                let h = std.simd.u32x8.load_slice(s.wide, hump_row + c * BATCH)
+                let h = std.simd.u32x8.load_slice(wide, hump_row + c * BATCH)
                 any_hump = any_hump | (o & h)
                 pair_hump = pair_hump | (side & h)
             }
@@ -627,7 +645,7 @@ priv fn Scanner.batch_kernel(mut s: Scanner, hay: [u8], at: [u32], len: [u32], c
         } else {
             bound = bound + (((free & ~is_zero(any_delim)) | (adjacent & follows)) & delimiter)
         }
-        let here = ~is_zero(std.simd.u32x8.load_slice(s.wide, row) & one) & ~column0
+        let here = ~is_zero(std.simd.u32x8.load_slice(wide, row) & one) & ~column0
         let unmatched = std.simd.u32x8.splat((s.gain * i).to_u32())
         let back = std.simd.u32x8.splat(s.prefix.to_u32()) + breaks
         regained = regained | (here & std.simd.u32x8.select(back > unmatched, back - unmatched, zero))

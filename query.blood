@@ -83,17 +83,10 @@ priv fn trim_slashes(t: [u8], leading: bool) -> [u8] {
     t[a..b]
 }
 
-priv fn starts_with_bytes(t: [u8], p: [u8]) -> bool {
-    if t.len() < p.len() { return false }
-    for i in 0..p.len() {
-        if t[i] != p[i] { return false }
-    }
-    true
-}
+priv fn starts_with_bytes(t: [u8], p: [u8]) -> bool { t.len() >= p.len() && t[0..p.len()] == p }
 
-priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    a.len() == b.len() && starts_with_bytes(a, b)
-}
+/// For literals, which `==` does not take for bytes.
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool { a == b }
 
 /// `"modified".starts_with(value)` and friends, in fff's order.
 priv fn parse_git_status(value: [u8]) -> Option<Constraint> {

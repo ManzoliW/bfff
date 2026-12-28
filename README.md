@@ -31,7 +31,7 @@ Needs Blood 0.0.25 (Clang 16+) on Linux x86-64 with AVX2.
 ```sh
 git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
-blood test                      # 29 tests
+blood test                      # 30 tests
 blood build -o bfff-bin         # release build
 ```
 
@@ -323,6 +323,7 @@ Known differences inside the ported area:
 - `grep.blood` - `grep/`, `fff-grep`, `simd_string_utils/memmem.rs`: literal search and content cache.
 - `main.blood` - Command line.
 - `bfff_tests.blood` - Unit tests (fff's and frizbee's own expectations where they apply).
+- `bfff_bench_tests.blood` - Benchmarks of the hot loops, for `blood bench bfff_bench_tests.blood`.
 - `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `fuzz_index.py`, `hostile.sh`, `corpora.sh`.
 - `assets/` - Logo and social preview image.
 

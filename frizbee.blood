@@ -155,6 +155,7 @@ pub fn score_fits_in_u8(needle_len: u64, s: Scoring) -> bool {
 }
 
 fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+@inline(always)
 fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
 fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 

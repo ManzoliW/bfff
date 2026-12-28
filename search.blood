@@ -196,12 +196,20 @@ priv fn sort_hits(ix: Index, mut v: Vec<Hit>) {
     }
 }
 
+/// The parts of a hit that the order looks at.
+@derive(Copy)
+priv struct Bar {
+    total: i64
+    mtime: u64
+    file: u32
+}
+
 /// The best `keep` hits seen so far, as a binary heap with the worst of them at the root.
 pub struct TopK {
     priv keep: u64
     priv items: Vec<Hit>
-    /// Only hits better than this are taken (enough others already beat the rest).
-    priv floor: Option<Hit>
+    /// Only better hits are taken: the worst kept one once there is no room for more.
+    priv bar: Bar
 }
 
 priv fn zero_hit() -> Hit {
@@ -210,30 +218,24 @@ priv fn zero_hit() -> Hit {
 
 /// `keep` is at most the number of candidates.
 pub fn TopK.new(keep: u64) -> TopK {
-    TopK { keep, items: Vec.with_capacity(std.num.min(keep, 1024)), floor: .None }
+    TopK { keep, items: Vec.with_capacity(std.num.min(keep, 1024)), bar: if keep == 0 { Bar { total: std.i64.MAX, mtime: std.u64.MAX, file: 0 } } else { Bar { total: std.i64.MIN, mtime: 0, file: 0 } } }
 }
 
 /// Whether a hit with this total could still be kept.
 @inline(always)
 pub fn TopK.admits(t: TopK, ix: Index, file: u32, total: i64) -> bool {
-    let h = zero_hit()
-    h.file = file
-    h.total = total
-    if t.floor is .Some(f) && !better(ix, h, f) { return false }
-    if t.items.len() < t.keep { return true }
-    t.keep > 0 && better(ix, h, t.items[0])
-}
-
-/// The worst kept hit, if there is no room for more.
-priv fn TopK.worst_kept(t: TopK) -> Option<Hit> {
-    if t.keep > 0 && t.items.len() == t.keep { .Some(t.items[0]) } else { .None }
+    if total != t.bar.total { return total > t.bar.total }
+    let m = ix.mtime[file.to_u64()]
+    m > t.bar.mtime || m == t.bar.mtime && file < t.bar.file
 }
 
 pub fn TopK.push(mut t: TopK, ix: Index, h: Hit) {
-    if t.floor is .Some(f) && !better(ix, h, f) { return }
-    if t.items.len() < t.keep {
+    if !t.admits(ix, h.file, h.total) { return }
+    let n = t.items.len()
+    let k: u64 = 0
+    if n < t.keep {
         t.items.push(h)
-        let k = t.items.len() - 1
+        k = n
         while k > 0 {
             let up = (k - 1) / 2
             if !better(ix, t.items[up], h) { break }
@@ -241,20 +243,20 @@ pub fn TopK.push(mut t: TopK, ix: Index, h: Hit) {
             k = up
         }
         t.items[k] = h
-        return
+        if n + 1 < t.keep { return }
+    } else {
+        while true {
+            let c = 2 * k + 1
+            if c >= n { break }
+            if c + 1 < n && better(ix, t.items[c], t.items[c + 1]) { c += 1 }
+            if !better(ix, h, t.items[c]) { break }
+            t.items[k] = t.items[c]
+            k = c
+        }
+        t.items[k] = h
     }
-    if t.keep == 0 || !better(ix, h, t.items[0]) { return }
-    let n = t.items.len()
-    let k: u64 = 0
-    while true {
-        let child = 2 * k + 1
-        if child >= n { break }
-        if child + 1 < n && better(ix, t.items[child], t.items[child + 1]) { child += 1 }
-        if !better(ix, h, t.items[child]) { break }
-        t.items[k] = t.items[child]
-        k = child
-    }
-    t.items[k] = h
+    let w = t.items[0]
+    t.bar = Bar { total: w.total, mtime: ix.mtime[w.file.to_u64()], file: w.file }
 }
 
 pub fn TopK.into_items(move t: TopK) -> Vec<Hit> { t.items }
@@ -338,7 +340,19 @@ pub fn Distance.penalty(mut d: Distance, dir: [u8]) -> i64 {
 // ---------------------------------------------------------------------------
 
 priv fn is_special_entry_point_file(name: [u8]) -> bool {
-    bytes_eq(name, "mod.rs") || bytes_eq(name, "lib.rs") || bytes_eq(name, "main.rs") || bytes_eq(name, "index.js") || bytes_eq(name, "index.jsx") || bytes_eq(name, "index.ts") || bytes_eq(name, "index.tsx") || bytes_eq(name, "index.mjs") || bytes_eq(name, "index.cjs") || bytes_eq(name, "index.vue") || bytes_eq(name, "__init__.py") || bytes_eq(name, "__main__.py") || bytes_eq(name, "main.go") || bytes_eq(name, "main.c") || bytes_eq(name, "index.php") || bytes_eq(name, "main.rb") || bytes_eq(name, "index.rb")
+    let n = name.len()
+    if n < 6 || n > 11 { return false }
+    match name[0] {
+        'm' => bytes_eq(name, "mod.rs") || bytes_eq(name, "main.rs") || bytes_eq(name, "main.go") || bytes_eq(name, "main.c") || bytes_eq(name, "main.rb"),
+        'l' => bytes_eq(name, "lib.rs"),
+        'i' => {
+            if !starts_with_bytes(name, "index.") { return false }
+            let e = name[6..n]
+            bytes_eq(e, "js") || bytes_eq(e, "jsx") || bytes_eq(e, "ts") || bytes_eq(e, "tsx") || bytes_eq(e, "mjs") || bytes_eq(e, "cjs") || bytes_eq(e, "vue") || bytes_eq(e, "php") || bytes_eq(e, "rb")
+        },
+        '_' => bytes_eq(name, "__init__.py") || bytes_eq(name, "__main__.py"),
+        _ => false,
+    }
 }
 
 priv fn common_suffix_len_ignore_case(path: [u8], other: [u8]) -> u64 {
@@ -399,6 +413,14 @@ priv struct Bonuses {
 priv fn Bonuses.full(b: Bonuses, base: i64) -> i64 {
     let name = std.num.min(base / 6, 30)
     if b.whole_name { std.num.max(name, base / 5 * 2) } else { name }
+}
+
+/// The highest total that any file with this bound on its path score can have. Needs no look at
+/// the file.
+@inline(always)
+priv fn Scorer.ceiling(sc: Scorer, base: i64) -> i64 {
+    let aligned = if sc.has_sep && sc.main.len() > 10 { base } else { 0 }
+    base + aligned + base / 5 * 2
 }
 
 /// Percent of the query that a path ends with, as far as fff counts it.
@@ -718,6 +740,7 @@ priv fn Judge.new(q: Query, order: [u64], typos: [u64], swapped: bool, has_sep: 
 priv fn Judge.rank_span(mut j: Judge, ix: Index, cands: [Cand], bounds: [u16], lo: u64, hi: u64, seed_end: u64, seed_guess: u32, mut top: TopK) {
     let width = row_width(j.matchers.len())
     for k in lo..hi {
+        if !top.admits(ix, cands[k].file, j.scorer.ceiling(cands[k].bound.to_i64())) { continue }
         if k < seed_end && cands[k].guess.to_u32() >= seed_guess { continue }
         j.rank(ix, cands[k], bounds[k * width..(k + 1) * width], mut top)
     }
@@ -882,11 +905,11 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         let oldest: u64 = 0
         let h = zero_hit()
         for k in 0..wn {
-            let fi: u32 = if all { k.to_u32() } else { work[k] }
-            if ix.mtime[fi.to_u64()] < oldest { continue }
-            h.file = fi
+            let f: u32 = if all { k.to_u32() } else { work[k] }
+            if ix.mtime[f.to_u64()] < oldest { continue }
+            h.file = f
             top.push(ix, h)
-            if top.worst_kept() is .Some(last) { oldest = ix.mtime[last.file.to_u64()] }
+            oldest = top.bar.mtime
         }
         return SearchResult { hits: top.page(ix, o.offset), total_matched: wn, unsupported: "" }
     }
@@ -935,8 +958,6 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     if found.cands.len() == 0 { return empty_result("") }
 
     let check_filename = !has_sep && found.cands.len() <= 15000
-    let main: [u8] = q.parts[0]
-    let current: [u8] = o.current_file
     let top = TopK.new(keep)
     let judge = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
     let cands: [Cand] = found.cands
@@ -964,11 +985,11 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     if count >= PARALLEL_RANKING_MIN_MATCHES && workers > 1 {
         let chunks = (count + RANKING_CHUNK - 1) / RANKING_CHUNK
         let next = std.sync.Atomic.new(0u64)
-        let floor = top.worst_kept()
+        let bar = top.bar
         let tops: Vec<Vec<Hit>> = std.tasks.run_workers(workers) { _w =>
             let j = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
             let local = TopK.new(keep)
-            local.floor = floor
+            local.bar = bar
             while true {
                 let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
                 if c >= chunks { break }
