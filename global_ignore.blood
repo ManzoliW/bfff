@@ -1,0 +1,163 @@
+namespace bfff
+
+// The user's own ignore file (git's `core.excludesFile`), read the way fff's walker reads it:
+// ripgrep's `ignore` crate looks for its path in git's configuration files and anchors rules
+// such as `/build` or `docs/*.pdf` to the current directory of the process.
+
+struct GlobalIgnore {
+    path: str
+    /// The rules as written, for folders at or below the current directory.
+    rules: Vec<u8>
+    /// The same rules relative to the root of the file system, for any other folder.
+    rooted: Vec<u8>
+    cwd: str
+    /// Whether what some rule matches depends on where the walk starts.
+    slashed: bool
+}
+
+/// The first `excludesFile = path` of a git configuration file, in whatever section it stands.
+priv fn excludes_file_in(config: str) -> Option<str> {
+    let key = "excludesfile"
+    for line: str in std.text.split(config, "\n") {
+        let l = line.trim()
+        if l.len() < key.len() { continue }
+        let same = true
+        for i in 0..key.len() {
+            if (l.byte(i) | 32) != key.byte(i) { same = false }
+        }
+        if !same { continue }
+        let v = l[key.len()..l.len()].trim()
+        if !v.starts_with("=") { continue }
+        v = v[1..v.len()].trim()
+        if v.starts_with("\"") { v = v[1..v.len()].trim() }
+        if v.ends_with("\"") { v = v[0..v.len() - 1].trim() }
+        if v.len() == 0 || v.contains(" ") || v.contains("\t") { continue }
+        return .Some(v.clone())
+    }
+    .None
+}
+
+priv fn read_small(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    if walk.read_ignore_file_fs(path) is .Ok { data } { out.push_bytes(data) }
+    out
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn excludes_file() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = env("HOME")
+    let config = env("XDG_CONFIG_HOME")
+    if config.len() == 0 && home.len() > 0 { config = std.path.join(home, ".config") }
+    let system = env("GIT_CONFIG_SYSTEM")
+    let places: Vec<str> = [
+        env("GIT_CONFIG_GLOBAL"),
+        if home.len() > 0 { std.path.join(home, ".gitconfig") } else { "" },
+        if config.len() > 0 { std.path.join(config, "git/config") } else { "" },
+        if system.len() > 0 { system } else { "/etc/gitconfig" },
+    ]
+    for place in places {
+        if place.len() == 0 { continue }
+        if excludes_file_in(std.text.from_utf8_lossy(read_small(place))) is .Some(path) {
+            let in_home = path == "~" || path.starts_with("~/")
+            return if in_home && home.len() > 0 { "$home${path[1..path.len()]}" } else { path }
+        }
+    }
+    if config.len() > 0 { std.path.join(config, "git/ignore") } else { "" }
+}
+
+/// Rewrites the rules that are relative to `cwd` to be relative to the root of the file system.
+/// The flag tells whether any rule has a slash that is not its last character.
+priv fn root_rules(rules: [u8], cwd: str) -> (Vec<u8>, bool) {
+    let prefix: Vec<u8> = []
+    for i in 0..cwd.len() {
+        let b = cwd.byte(i)
+        if b == '\\' || b == '*' || b == '?' || b == '[' || b == ']' || b == '{' || b == '}' { prefix.push('\\') }
+        prefix.push(b)
+    }
+    if cwd != "/" { prefix.push('/') }
+    let out: Vec<u8> = []
+    let slashed = false
+    let n = rules.len()
+    let at: u64 = if n >= 3 && rules[0] == 0xEF && rules[1] == 0xBB && rules[2] == 0xBF { 3 } else { 0 }
+    while at < n {
+        let end = std.bytes.find_byte(rules, at, n, '\n')
+        let line = rules[at..end]
+        at = end + 1
+        let len = line.len()
+        if len > 0 && line[len - 1] == '\r' { len -= 1 }
+        while len > 0 && line[len - 1] == ' ' && !(len > 1 && line[len - 2] == '\\') { len -= 1 }
+        if len == 0 || line[0] == '#' { continue }
+        let bang: u64 = if line[0] == '!' { 1 } else { 0 }
+        let from = if bang < len && line[bang] == '/' { bang + 1 } else { bang }
+        if from == len { continue }
+        // a slash at the end only says that the rule is for folders
+        let last = if line[len - 1] == '/' { len - 1 } else { len }
+        let anchored = from > bang || std.bytes.find_byte(line, from, last, '/') < last
+        slashed = slashed || anchored
+        let anywhere = last - from >= 2 && line[from] == '*' && line[from + 1] == '*' && (last - from == 2 || line[from + 2] == '/')
+        if anchored && !anywhere {
+            if std.bytes.find_byte(prefix, 0, prefix.len(), '\n') < prefix.len() { continue }
+            if bang == 1 { out.push('!') }
+            out.push_bytes(prefix)
+            out.push_bytes(line[from..len])
+        } else {
+            out.push_bytes(line[0..len])
+        }
+        out.push('\n')
+    }
+    (out, slashed)
+}
+
+fn GlobalIgnore.load() -> GlobalIgnore needs { std.sys.Fs, std.sys.Env } {
+    let path = excludes_file()
+    let rules: Vec<u8> = if path.len() > 0 { read_small(path) } else { [] }
+    // without a current directory, `ignore` leaves the file out
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
+    if cwd.len() == 0 { rules.clear() }
+    let (rooted, slashed) = root_rules(rules, cwd)
+    if rooted.len() == 0 { rules.clear() }
+    GlobalIgnore { path, rules, rooted, cwd, slashed }
+}
+
+/// `folder` relative to `base`, when it is `base` or lies below it.
+priv fn below(folder: str, base: str) -> Option<str> {
+    if folder == base { return .Some("") }
+    if !folder.starts_with(base) { return .None }
+    if base.ends_with("/") { return .Some(folder[base.len()..folder.len()].clone()) }
+    if folder.byte(base.len()) != '/' { return .None }
+    .Some(folder[base.len() + 1..folder.len()].clone())
+}
+
+/// Adds the rules to those of a walk that starts at `folder`, an absolute path.
+fn GlobalIgnore.add_to(g: GlobalIgnore, folder: str, mut ig: walk.Ignore) {
+    let (base, rules): (str, [u8]) = match below(folder, g.cwd) {
+        .Some(rel) => (rel, g.rules),
+        .None => (folder[1..folder.len()].clone(), g.rooted),
+    }
+    let kind = if base.len() == 0 { walk.BaseKind.UnderRoot } else { walk.BaseKind.Ancestor }
+    ig.add_bytes_tiered_raw(base, kind, rules, walk.Tier.Global)
+}
+
+test "global ignore rules away from the current directory" {
+    let cases: Vec<(str, str, bool)> = [
+        ("*.log\n", "*.log\n", false),
+        ("build/\n!keep\n# a/b\n\n", "build/\n!keep\n", false),
+        ("/build\r\n!docs/*.pdf  \n", "/home/a\\[b\\]/build\n!/home/a\\[b\\]/docs/*.pdf\n", true),
+        ("**/x/y\n/**/z\n**\na/**", "**/x/y\n/**/z\n**\n/home/a\\[b\\]/a/**\n", true),
+        ("**foo/bar\n/\n!\n", "/home/a\\[b\\]/**foo/bar\n", true),
+    ]
+    for (rules, want, slashed) in cases {
+        let (got, s) = root_rules(rules, "/home/a[b]")
+        assert std.text.from_utf8_lossy(got) == want
+        assert s == slashed
+    }
+    let (at_root, _) = root_rules("/build\n", "/")
+    assert std.text.from_utf8_lossy(at_root) == "/build\n"
+}
+
+test "excludesFile in git's configuration" {
+    assert excludes_file_in("[core]\n\texcludesFile = ~/mine\n") == Option.Some("~/mine")
+    assert excludes_file_in("[a]\nEXCLUDESFILE=\"/x/y\"  \r\nexcludesfile = /z\n") == Option.Some("/x/y")
+    assert excludes_file_in("excludesfiles = /x\n#excludesfile = /x\nexcludesfile =\nexcludesfile = a b\n") == Option.None
+}

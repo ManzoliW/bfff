@@ -6,7 +6,6 @@ namespace bfff
 
 pub struct Index {
     pub root: str
-    pub root_os: std.path.OsPath
     pub git: bool
     pub arena: Vec<u8>
     pub start: Vec<u32>
@@ -15,14 +14,9 @@ pub struct Index {
     pub size: Vec<u64>
     pub mtime: Vec<u64>
     pub binary: Vec<bool>
-    /// The files grep searches, in its order: not binary, not empty, at most
-    /// `MAX_GREP_FILE_SIZE`, most recently modified first (ties in index order).
-    pub text_files: Vec<u32>
-    /// Size of the largest of them.
-    pub largest_text: u64
     /// Length of the longest path.
     pub longest: u64
-    /// Directories that could not be read and paths too long to index.
+    /// Folders that could not be read, and paths too long to index.
     pub skipped: u64
 }
 
@@ -82,106 +76,172 @@ priv fn ends_with_blp(name: [u8]) -> bool {
     n > 4 && std.bytes.eq_ignore_ascii_case(name, n - 4, n, ".blp")
 }
 
-priv const STAT_CHUNK: u64 = 256
+/// A folder with files in it. Its path ends with a slash; the root's is empty.
+@derive(Copy)
+priv struct Folder {
+    path: u32
+    path_len: u32
+    /// Its files: `count` entries of `files`, sorted by name.
+    first: u32
+    count: u32
+}
 
 @derive(Copy)
-priv struct FileStat {
-    at: u32
+priv struct FoundFile {
+    folder: u32
+    name: u32
+    name_len: u16
+    binary: bool
     size: u64
     mtime: u64
-    binary: bool
 }
 
-/// A run of walked files waiting for their stat; `base` is the walk position of the first.
-priv struct PathRun {
-    base: u64
-    paths: Vec<str>
-}
-
+/// What one worker found. A folder's files are always found by the same worker.
 priv struct WalkPart {
-    raw: Vec<u8>
-    rstart: Vec<u32>
-    rlen: Vec<u16>
-    rfname: Vec<u16>
-    stats: Vec<FileStat>
+    paths: Vec<u8>
+    folders: Vec<Folder>
+    names: Vec<u8>
+    files: Vec<FoundFile>
     skipped: u64
 }
 
-priv fn stat_run(exts: Set<str>, run: PathRun, mut out: Vec<FileStat>) needs { std.sys.Fs } {
-    for k in 0..run.paths.len() {
-        let st = std.sys.Fs.stat(run.paths[k]) catch { std.sys.IoError { .. } => continue }
-        // replaced since the walk listed it
-        if !(st.kind is .File) { continue }
-        let full: [u8] = run.paths[k]
-        let cut: u64 = match std.bytes.rfind_byte(full, '/') {
-            .Some(p) => p + 1,
-            .None => 0,
+priv fn WalkPart.path(p: WalkPart, f: Folder) -> [u8] { p.paths[f.path.to_u64()..f.path.to_u64() + f.path_len.to_u64()] }
+priv fn WalkPart.name(p: WalkPart, f: FoundFile) -> [u8] { p.names[f.name.to_u64()..f.name.to_u64() + f.name_len.to_u64()] }
+
+priv fn WalkPart.add_folder(mut p: WalkPart, prefix: [u8], rel: [u8]) -> u32 {
+    let path = p.paths.len().to_u32()
+    p.paths.push_bytes(prefix)
+    if rel.len() > 0 {
+        p.paths.push_bytes(rel)
+        p.paths.push('/')
+    }
+    p.folders.push(Folder { path, path_len: p.paths.len().to_u32() - path, first: 0, count: 0 })
+    (p.folders.len() - 1).to_u32()
+}
+
+/// Sorts the files by folder and name and tells the folders where theirs are.
+priv fn WalkPart.sort(mut p: WalkPart) {
+    let names: [u8] = p.names
+    p.files.sort_unstable_by { a, b =>
+        if a.folder != b.folder {
+            a.folder.cmp(b.folder)
+        } else {
+            std.bytes.cmp(names[a.name.to_u64()..a.name.to_u64() + a.name_len.to_u64()], names[b.name.to_u64()..b.name.to_u64() + b.name_len.to_u64()])
         }
-        out.push(FileStat {
-            at: (run.base + k).to_u32(),
-            size: st.len,
-            mtime: if st.modified.ns > 0 { (st.modified.ns / 1_000_000_000).to_u64() } else { 0 },
-            binary: is_binary_path(exts, run.paths[k], full[cut..full.len()]),
-        })
+    }
+    for i in 0..p.files.len() {
+        let k = p.files[i].folder.to_u64()
+        if p.folders[k].count == 0 { p.folders[k].first = i.to_u32() }
+        p.folders[k].count += 1
     }
 }
 
-priv fn walk_files(root: str, git: bool, ch: std.sync.Channel<PathRun>, exts: Set<str>, mut part: WalkPart) needs { std.sys.Fs } {
-    let opts = walk.Options.new([root.clone()])
+/// Folders waiting for a worker. A worker walks its folder to the end, but gives away the
+/// folders it meets whenever fewer than `spare` are waiting.
+priv struct Hunt {
+    folders: std.sync.Channel<str>
+    waiting: std.sync.Atomic<u64>
+    /// Folders waiting or being walked; the last one done ends the hunt.
+    open: std.sync.Atomic<u64>
+    spare: u64
+}
+
+/// The file system as fff's walker sees it: fff obeys `.gitignore` and `.ignore` files, but
+/// `.rgignore` files, which `walk` reads as well, mean nothing to it. A program that builds an
+/// index provides this layer next to `std.sys.Host`.
+pub layer FffFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        // the one failure that `walk` does not report as an unreadable ignore file
+        if path.ends_with("/.rgignore") { fail std.sys.io(std.sys.IoKind.IsDir, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Whether `dir` or a folder above it has a `.git`, whatever it is: that is when the `ignore`
+/// crate applies git's rules.
+priv fn below_git(dir: str) -> bool needs { std.sys.Fs } {
+    let at = dir.clone()
+    while true {
+        if exists(std.path.join(at, ".git")) { return true }
+        let up = std.path.parent(at) catch { NotFound { .. } => return false }
+        if up.len() == 0 || up == at { return false }
+        at = up
+    }
+    false
+}
+
+/// Walks `folder` (relative to the root, "" for the root itself), stats its files and adds them
+/// to `part`. `resolved` is the absolute path of the root.
+priv fn walk_folder(root: str, resolved: str, folder: str, git: bool, global: GlobalIgnore, excludes: Vec<walk.Glob>, exts: Set<str>, hunt: Hunt, mut part: WalkPart) needs { std.sys.Fs } {
+    let opts = walk.Options.new([if folder.len() == 0 { root.clone() } else { std.path.join(root, folder) }])
     // fff: `.hidden(backend.is_none())`: dotfiles are indexed only inside a git repository
     opts.hidden = git
     opts.enter_git = false
     opts.gitignore = walk.GitIgnorePolicy.RepoOnly
     opts.sorted = false
-    if !git {
-        for i in 0..IGNORED_DIRS.len() {
-            opts.excludes.push(walk.Glob.parse("**/${IGNORED_DIRS[i]}/"))
-        }
-    }
+    opts.excludes = excludes.clone()
+    let here = if folder.len() == 0 { resolved.clone() } else { std.path.join(resolved, folder) }
+    let use_global = global.rules.len() > 0 && (git || global.slashed && below_git(here))
+    // `walk` itself anchors global rules to the folder it starts from. Without slashes there is
+    // nothing to anchor; with them, a walk outside every repository lists only its own folder, so
+    // that each repository below gets a walk of its own.
+    let list_only = global.slashed && !use_global
+    if global.rules.len() > 0 && !use_global && !list_only { opts.global_ignore = .Some(global.path.clone()) }
     let w = walk.Walk.new(opts)
-    part.raw.reserve(1 << 20)
-    let pending: Vec<str> = Vec.with_capacity(STAT_CHUNK)
-    let base: u64 = 0
-    while w.next() is .Some(e) {
-        if !(e.kind is .File) { continue }
+    if use_global { global.add_to(here, mut w.ig) }
+    let prefix: Vec<u8> = []
+    if folder.len() > 0 {
+        prefix.push_bytes(folder)
+        prefix.push('/')
+    }
+    // the open folders from `folder` down to the one being listed
+    let at: Vec<u32> = [part.add_folder(prefix, "")]
+    while true {
+        // the walk reads its depth limit at every step; at 1 it lists folders without entering them
+        let give = list_only || hunt.waiting.load(std.sync.Ordering.Relaxed) < hunt.spare
+        w.opts.max_depth = if give { 1 } else { 0 }
+        let e = match w.next() {
+            .Some(e) => e,
+            .None => break,
+        }
         let rel: [u8] = e.rel
         if rel.len() == 0 { continue }
-        // lengths are 16-bit and positions in the path arena 32-bit
-        if rel.len() > 65535 || part.raw.len() + rel.len() + ARENA_PAD > 0xFFFF_FFFF {
+        // lengths are 16-bit, and positions 32-bit
+        if prefix.len() + rel.len() > 65534 || part.paths.len() + part.names.len() > 0x7FFF_FFFF {
             part.skipped += 1
             continue
         }
-        let foff: u64 = match std.bytes.rfind_byte(rel, '/') {
-            .Some(p) => p + 1,
-            .None => 0,
-        }
-        part.rstart.push(part.raw.len().to_u32())
-        part.rlen.push(rel.len().to_u16())
-        part.rfname.push(foff.to_u16())
-        part.raw.push_bytes(rel)
-        pending.push(e.path.clone())
-        if pending.len() == STAT_CHUNK {
-            let count = pending.len()
-            let full: Vec<str> = Vec.with_capacity(STAT_CHUNK)
-            let run = PathRun { base, paths: std.mem.replace(mut pending, full) }
-            match ch.send(move run) {
-                .Ok(_) => {}
-                // the channel is only closed by this worker, after the walk
-                .Err(.Full { item }) => stat_run(exts, item, mut part.stats),
-                .Err(.Closed { item }) => stat_run(exts, item, mut part.stats),
+        if e.kind is .Dir {
+            if give {
+                let whole: Vec<u8> = prefix.clone()
+                whole.push_bytes(rel)
+                let _ = hunt.open.fetch_add(1, std.sync.Ordering.Relaxed)
+                let _ = hunt.waiting.fetch_add(1, std.sync.Ordering.Relaxed)
+                // the channel closes after the last open folder, and this one is still open
+                let _ = hunt.folders.send(std.text.from_utf8_lossy(whole))
+            } else {
+                at.truncate(e.depth)
+                at.push(part.add_folder(prefix, rel))
             }
-            base += count
+            continue
         }
+        if !(e.kind is .File) { continue }
+        let st = std.sys.Fs.stat(e.path) catch { std.sys.IoError { .. } => continue }
+        // replaced since the walk listed it
+        if !(st.kind is .File) { continue }
+        let name: [u8] = e.name
+        part.files.push(FoundFile {
+            folder: at[e.depth - 1],
+            name: part.names.len().to_u32(),
+            name_len: name.len().to_u16(),
+            size: st.len,
+            mtime: if st.modified.ns > 0 { (st.modified.ns / 1_000_000_000).to_u64() } else { 0 },
+            binary: is_binary_path(exts, e.path, name),
+        })
+        part.names.push_bytes(name)
     }
     part.skipped += w.all_errors().len()
-    if pending.len() > 0 {
-        let run = PathRun { base, paths: pending }
-        match ch.send(move run) {
-            .Ok(_) => {}
-            .Err(.Full { item }) => stat_run(exts, item, mut part.stats),
-            .Err(.Closed { item }) => stat_run(exts, item, mut part.stats),
-        }
-    }
 }
 
 priv fn is_binary_path(exts: Set<str>, full: str, name: [u8]) -> bool needs { std.sys.Fs } {
@@ -202,12 +262,27 @@ priv fn is_binary_path(exts: Set<str>, full: str, name: [u8]) -> bool needs { st
     got.is_ok() && std.bytes.find_byte(head, 0, head.len(), 0) < head.len()
 }
 
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// Whether libgit2 would open `dir`'s `.git`: a folder with the parts every repository has, or
+/// the file of a linked worktree or a submodule, which names such a folder.
+priv fn has_repository(dir: str) -> bool needs { std.sys.Fs } {
+    let git = std.path.join(dir, ".git")
+    let st = std.sys.Fs.stat(git) catch { std.sys.IoError { .. } => return false }
+    if st.kind is .Dir {
+        return exists(std.path.join(git, "HEAD")) && exists(std.path.join(git, "objects")) && exists(std.path.join(git, "refs"))
+    }
+    if !(st.kind is .File) || st.len > 65536 { return false }
+    let text = std.sys.Fs.read_text(git) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    if !text.starts_with("gitdir:") { return false }
+    exists(std.path.join(std.path.join(dir, text[7..text.len()].trim()), "HEAD"))
+}
+
+/// Whether `root`, a resolved path, lies in a git repository.
 priv fn in_git_repo(root: str) -> bool needs { std.sys.Fs } {
     let dir = root.clone()
     while true {
-        let probe = std.path.join(dir, ".git")
-        let found = std.sys.Fs.exists(probe) catch { std.sys.IoError { .. } => false }
-        if found { return true }
+        if has_repository(dir) { return true }
         let up = std.path.parent(dir) catch { NotFound { .. } => return false }
         if up.len() == 0 || up == dir { return false }
         dir = up
@@ -215,7 +290,7 @@ priv fn in_git_repo(root: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     // a missing or unreadable root is an error, not an empty index
     // (the root itself may be a symbolic link; the walk does not follow any below it)
     let resolved = std.sys.Fs.resolve(root)?
@@ -224,117 +299,104 @@ pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.tasks.Tasks } fai
         fail std.sys.IoError { path: root.clone(), kind: std.sys.IoKind.Invalid }
     }
     let git = in_git_repo(resolved)
+    let global = GlobalIgnore.load()
     let exts: Set<str> = Set.new()
     for i in 0..BINARY_EXTS.len() {
         exts.insert(BINARY_EXTS[i].clone())
     }
-    // One stat per file costs more than the walk itself, so the two overlap: worker 0 walks
-    // and hands out runs of paths, the rest of the pool stats them as they arrive, and
-    // worker 0 joins in once the walk is done.
-    let ch: std.sync.Channel<PathRun> = std.sync.Channel.unbounded()
+    let excludes: Vec<walk.Glob> = []
+    if !git {
+        for i in 0..IGNORED_DIRS.len() {
+            excludes.push(walk.Glob.parse("**/${IGNORED_DIRS[i]}/"))
+        }
+    }
     let workers = std.tasks.Tasks.width()
-    let outs: Vec<WalkPart> = std.tasks.run_workers(workers) { w =>
-        let part = WalkPart { raw: [], rstart: [], rlen: [], rfname: [], stats: [], skipped: 0 }
-        if w == 0 {
-            walk_files(root, git, ch, exts, mut part)
-            ch.close()
-        }
+    let hunt = Hunt {
+        folders: std.sync.Channel.unbounded(),
+        waiting: std.sync.Atomic.new(1),
+        open: std.sync.Atomic.new(1),
+        spare: if workers > 1 { workers } else { 0 },
+    }
+    let _ = hunt.folders.send("")
+    let parts: Vec<WalkPart> = std.tasks.run_workers(workers) { w =>
+        let part = WalkPart { paths: [], folders: [], names: [], files: [], skipped: 0 }
         while true {
-            let run = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
-            stat_run(exts, run, mut part.stats)
+            let folder = hunt.folders.recv() catch { std.sync.ChannelClosed { .. } => break }
+            let _ = hunt.waiting.fetch_sub(1, std.sync.Ordering.Relaxed)
+            walk_folder(root, resolved, folder, git, global, excludes, exts, hunt, mut part)
+            if hunt.open.fetch_sub(1, std.sync.Ordering.AcqRel) == 1 { hunt.folders.close() }
         }
+        part.sort()
         part
     }
-    ch.release()
-    let raw: [u8] = outs[0].raw
-    let rstart: [u32] = outs[0].rstart
-    let rlen: [u16] = outs[0].rlen
-    let rfname: [u16] = outs[0].rfname
-    let found = rstart.len()
-    // files that vanished between the walk and the stat keep `seen == false` and are dropped
-    let seen: Vec<bool> = Vec.filled(found, false)
-    let rsize: Vec<u64> = Vec.filled(found, 0u64)
-    let rmtime: Vec<u64> = Vec.filled(found, 0u64)
-    let rbin: Vec<bool> = Vec.filled(found, false)
-    let n: u64 = 0
-    let skipped: u64 = 0
-    for p in 0..outs.len() {
-        skipped += outs[p].skipped
-        for j in 0..outs[p].stats.len() {
-            let f = outs[p].stats[j]
-            let i = f.at.to_u64()
-            seen[i] = true
-            rsize[i] = f.size
-            rmtime[i] = f.mtime
-            rbin[i] = f.binary
-            n += 1
-        }
-    }
+    let Hunt { folders, waiting, open, .. } = move hunt
+    let _ = std.sync.Channel.into_vec(move folders)
+    let _ = std.sync.Atomic.into_inner(move waiting)
+    let _ = std.sync.Atomic.into_inner(move open)
+
     // fff sorts by (directory part, file name), bytewise
-    let order: Vec<u32> = Vec.with_capacity(n)
-    for i in 0..found {
-        if seen[i] { order.push(i.to_u32()) }
+    let order: Vec<(u32, u32)> = []
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let skipped: u64 = 0
+    for p in 0..parts.len() {
+        n += parts[p].files.len()
+        bytes += parts[p].names.len()
+        skipped += parts[p].skipped
+        for k in 0..parts[p].folders.len() {
+            let f = parts[p].folders[k]
+            if f.count > 0 {
+                order.push((p.to_u32(), k.to_u32()))
+                bytes += f.count.to_u64() * f.path_len.to_u64()
+            }
+        }
     }
     order.sort_unstable_by { a, b =>
-        let ia = a.to_u64()
-        let ib = b.to_u64()
-        let sa = rstart[ia].to_u64()
-        let sb = rstart[ib].to_u64()
-        let fa = rfname[ia].to_u64()
-        let fb = rfname[ib].to_u64()
-        let c = std.bytes.cmp(raw[sa..sa + fa], raw[sb..sb + fb])
-        if c is .Equal {
-            std.bytes.cmp(raw[sa + fa..sa + rlen[ia].to_u64()], raw[sb + fb..sb + rlen[ib].to_u64()])
-        } else {
-            c
-        }
+        let pa = parts[a.0.to_u64()]
+        let pb = parts[b.0.to_u64()]
+        std.bytes.cmp(pa.path(pa.folders[a.1.to_u64()]), pb.path(pb.folders[b.1.to_u64()]))
     }
     let ix = Index {
         root: root.clone(),
-        root_os: std.path.OsPath.from_str(root),
         git,
-        arena: Vec.with_capacity(raw.len() + ARENA_PAD),
+        arena: Vec.with_capacity(bytes + ARENA_PAD),
         start: Vec.with_capacity(n),
         len: Vec.with_capacity(n),
         fname: Vec.with_capacity(n),
         size: Vec.with_capacity(n),
         mtime: Vec.with_capacity(n),
         binary: Vec.with_capacity(n),
-        text_files: Vec.with_capacity(n),
-        largest_text: 0,
         longest: 0,
         skipped,
     }
     // fff keeps indexable files first (text, non-empty, at most MAX_INDEXABLE_FILE_SIZE),
     // then the rest, each group in sorted order
     for pass in 0..2 {
-        for k in 0..n {
-            let i = order[k].to_u64()
-            let indexable = !rbin[i] && rsize[i] > 0 && rsize[i] <= MAX_INDEXABLE_FILE_SIZE
-            if indexable != (pass == 0) { continue }
-            let s = rstart[i].to_u64()
-            let l = rlen[i].to_u64()
-            ix.start.push(ix.arena.len().to_u32())
-            ix.len.push(rlen[i])
-            ix.longest = std.num.max(ix.longest, l)
-            ix.fname.push(rfname[i])
-            ix.size.push(rsize[i])
-            ix.mtime.push(rmtime[i])
-            ix.binary.push(rbin[i])
-            ix.arena.push_bytes(raw[s..s + l])
+        for o in 0..order.len() {
+            let part = parts[order[o].0.to_u64()]
+            let folder = part.folders[order[o].1.to_u64()]
+            let path = part.path(folder)
+            for k in folder.first.to_u64()..(folder.first + folder.count).to_u64() {
+                let f = part.files[k]
+                let indexable = !f.binary && f.size > 0 && f.size <= MAX_INDEXABLE_FILE_SIZE
+                if indexable != (pass == 0) { continue }
+                let len = path.len() + f.name_len.to_u64()
+                if ix.arena.len() + len + ARENA_PAD > 0xFFFF_FFFF {
+                    ix.skipped += 1
+                    continue
+                }
+                ix.start.push(ix.arena.len().to_u32())
+                ix.len.push(len.to_u16())
+                ix.longest = std.num.max(ix.longest, len)
+                ix.fname.push(folder.path_len.to_u16())
+                ix.size.push(f.size)
+                ix.mtime.push(f.mtime)
+                ix.binary.push(f.binary)
+                ix.arena.push_bytes(path)
+                ix.arena.push_bytes(part.name(f))
+            }
         }
     }
     for i in 0..ARENA_PAD { ix.arena.push(0) }
-    for i in 0..n {
-        if ix.binary[i] || ix.size[i] == 0 || ix.size[i] > MAX_GREP_FILE_SIZE { continue }
-        ix.text_files.push(i.to_u32())
-        ix.largest_text = std.num.max(ix.largest_text, ix.size[i])
-    }
-    let mt: [u64] = ix.mtime
-    ix.text_files.sort_unstable_by { a, b =>
-        let ma = mt[a.to_u64()]
-        let mb = mt[b.to_u64()]
-        if ma != mb { mb.cmp(ma) } else { a.cmp(b) }
-    }
     ix
 }

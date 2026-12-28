@@ -270,7 +270,7 @@ test "top-k pruning: cases random paths rarely reach" {
 
 priv fn index_with_mtimes(mtimes: [u64]) -> Index {
     let n = mtimes.len()
-    Index { root: "", root_os: std.path.OsPath.from_str(""), git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), text_files: [], largest_text: 0, longest: 65535, skipped: 0 }
+    Index { root: "", git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), longest: 65535, skipped: 0 }
 }
 
 test "the kept hits are the best ones, in any order of arrival" (seed: u64) {

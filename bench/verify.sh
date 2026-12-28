@@ -13,7 +13,7 @@ FFFREF=${FFFREF:-$HERE/fffref/target/release/fffref}
 BFFF=${BFFF:-$HERE/../bfff-bin}
 export FFFREF BFFF
 WORK=${WORK:-$(mktemp -d)}
-FUZZY_N=${FUZZY_N:-3000}; GREP_N=${GREP_N:-500}; NEEDLES=${NEEDLES:-300}; JOBS=${JOBS:-5}
+FUZZY_N=${FUZZY_N:-3000}; GREP_N=${GREP_N:-500}; NEEDLES=${NEEDLES:-300}; TREES=${TREES:-100}; JOBS=${JOBS:-5}
 
 check() { # name fileA fileB what
   local result=FAIL
@@ -62,6 +62,9 @@ grep_pages() {
 }
 
 all=$WORK/result.txt; : > "$all"
+for seed in 1 2 3 4; do python3 "$HERE/fuzz_index.py" "$FFFREF" "$BFFF" $seed "$TREES" > "$WORK/trees$seed.log" 2>&1 & done; wait
+if [ "$(cat "$WORK"/trees?.log | grep -c ' 0 differ')" = 4 ]; then printf 'PASS  %-62s %s\n' "random trees: index at 1, 2, 8 and 16 threads" "$((TREES * 4)) trees" | tee -a "$all"
+else echo "FAIL  random trees: index" | tee -a "$all"; cat "$WORK"/trees?.log | cut -c1-600; fi
 for dir in "$@"; do
   name=$(basename "$dir"); w=$WORK/$name; mkdir -p "$w"
   if [ -e "$dir/.git" ]; then echo "SKIP  $name: has .git (git boosts are not ported)"; continue; fi

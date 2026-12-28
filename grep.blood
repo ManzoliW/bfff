@@ -82,8 +82,13 @@ pub struct GrepResult {
 
 /// fff's persistent content cache (`FileItem::get_cached_content`, `ContentCacheBudget`):
 /// files of at least 4 KiB stay memory-mapped between searches, up to a per-repository
-/// budget; everything else is read on each search.
+/// budget; everything else is read on each search. It also holds the order in which to search.
 pub linear struct ContentCache {
+    /// The files that can be searched: not binary, not empty, at most `MAX_GREP_FILE_SIZE`,
+    /// most recently modified first (ties in index order).
+    priv files: Vec<u32>
+    /// Size of the largest of them.
+    priv largest: u64
     priv maps: Vec<std.ReadMap>
     priv slot: Vec<u32>
     priv bytes: u64
@@ -140,10 +145,29 @@ priv fn Reader.map(mut r: Reader, ix: Index, file: u32) -> std.ReadMap needs { s
     }
 }
 
-pub fn ContentCache.new(file_count: u64) -> ContentCache {
+pub fn ContentCache.new(ix: Index) -> ContentCache {
+    let file_count = ix.count()
     let max_files: u64 = if file_count > 50000 { 5000 } else if file_count > 10000 { 10000 } else { 30000 }
     let max_bytes: u64 = if file_count > 50000 { 134217728 } else if file_count > 10000 { 268435456 } else { 536870912 }
-    ContentCache { maps: Vec.new_linear(), slot: Vec.filled(file_count, 0), bytes: 0, max_files, max_bytes }
+    with_budget(ix, max_files, max_bytes)
+}
+
+priv fn with_budget(ix: Index, max_files: u64, max_bytes: u64) -> ContentCache {
+    let n = ix.count()
+    let files: Vec<u32> = Vec.with_capacity(n)
+    let largest: u64 = 0
+    for i in 0..n {
+        if ix.binary[i] || ix.size[i] == 0 || ix.size[i] > MAX_GREP_FILE_SIZE { continue }
+        files.push(i.to_u32())
+        largest = std.num.max(largest, ix.size[i])
+    }
+    let mtime: [u64] = ix.mtime
+    files.sort_unstable_by { a, b =>
+        let ma = mtime[a.to_u64()]
+        let mb = mtime[b.to_u64()]
+        if ma != mb { mb.cmp(ma) } else { a.cmp(b) }
+    }
+    ContentCache { files, largest, maps: Vec.new_linear(), slot: Vec.filled(n, 0), bytes: 0, max_files, max_bytes }
 }
 
 /// Maps `file` if it qualifies and the budget allows; a no-op when it is already cached.
@@ -163,10 +187,8 @@ priv fn ContentCache.install(mut c: ContentCache, ix: Index, file: u32, max_file
     }
 }
 
-/// A cache that stays empty, for a process that searches once.
-pub fn ContentCache.none(file_count: u64) -> ContentCache {
-    ContentCache { maps: Vec.new_linear(), slot: Vec.filled(file_count, 0), bytes: 0, max_files: 0, max_bytes: 0 }
-}
+/// A cache that keeps no file, for a process that searches once.
+pub fn ContentCache.none(ix: Index) -> ContentCache { with_budget(ix, 0, 0) }
 
 pub fn ContentCache.cached_files(c: ContentCache) -> u64 { c.maps.len() }
 
@@ -451,34 +473,33 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
     let finder = Finder.new(text, !upper)
     // prefilter: text files within the size limit that pass the constraints, most recently
     // modified first (frecency is not ported, so mtime is the whole ranking)
-    let all: [u32] = ix.text_files
     let some: Vec<u32> = []
-    let filter = cs.len() > 0 || ix.largest_text > o.max_file_size
+    let filter = cs.len() > 0 || cache.largest > o.max_file_size
     if filter {
-        for k in 0..all.len() {
-            let fi = all[k].to_u64()
+        for k in 0..cache.files.len() {
+            let fi = cache.files[k].to_u64()
             if ix.size[fi] > o.max_file_size { continue }
-            if !constraints_match(cs, ix.path(all[k]), ix.fname[fi].to_u64()) { continue }
-            some.push(all[k])
+            if !constraints_match(cs, ix.path(cache.files[k]), ix.fname[fi].to_u64()) { continue }
+            some.push(cache.files[k])
         }
     }
-    let files: [u32] = if filter { some } else { all }
-    res.filtered = files.len()
+    let count = if filter { some.len() } else { cache.files.len() }
+    res.filtered = count
     let page_limit = std.num.min(o.page_limit, MAX_PAGE_LIMIT)
     let workers = std.num.min(o.threads, std.tasks.Tasks.width())
     // the page is often full after a few files, which is not worth waking workers for
     let start: u64 = 0
     let filled_at = std.u64.MAX
-    let alone = if workers <= 1 { files.len() } else { std.num.min(files.len(), FILES_BEFORE_FORK) }
+    let alone = if workers <= 1 { count } else { std.num.min(count, FILES_BEFORE_FORK) }
     while start < alone && filled_at == std.u64.MAX {
         let before = res.lines.matches.len()
-        cache.install(ix, files[start], o.max_file_size, mut reader)
-        search_file(ix, cache, finder, files[start], start.to_u32(), 0, o.max_matches_per_file, mut reader, mut res.lines)
+        cache.install(ix, picked(cache, some, filter, start), o.max_file_size, mut reader)
+        search_file(ix, cache, finder, picked(cache, some, filter, start), start.to_u32(), 0, o.max_matches_per_file, mut reader, mut res.lines)
         if res.lines.matches.len() > before { res.files_with_matches += 1 }
         if res.lines.matches.len() >= page_limit { filled_at = start }
         start += 1
     }
-    if start < files.len() && filled_at == std.u64.MAX {
+    if start < count && filled_at == std.u64.MAX {
         // Workers claim runs of files in scan order and always finish what they claimed, so the
         // searched files are a prefix of the list. Once they hold enough matches to fill the
         // page, nobody claims more. (fff searches growing batches and waits after each one; the
@@ -491,20 +512,20 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
             let run: u64 = 1
             while found.load(std.sync.Ordering.Relaxed) < page_limit {
                 let at = next.fetch_add(run, std.sync.Ordering.Relaxed)
-                if at >= files.len() { break }
+                if at >= count { break }
                 let before = out.matches.len()
-                for k in at..std.num.min(at + run, files.len()) {
-                    search_file(ix, cache, finder, files[k], k.to_u32(), w.to_u32(), o.max_matches_per_file, mut local, mut out)
+                for k in at..std.num.min(at + run, count) {
+                    search_file(ix, cache, finder, picked(cache, some, filter, k), k.to_u32(), w.to_u32(), o.max_matches_per_file, mut local, mut out)
                 }
                 if out.matches.len() > before { let _ = found.fetch_add(out.matches.len() - before, std.sync.Ordering.Relaxed) }
                 // short runs while the page may still fill, and at the end, so that nobody waits
-                let left = files.len() - std.num.min(at + run, files.len())
+                let left = count - std.num.min(at + run, count)
                 run = std.num.clamp(std.num.min(at - start, left) / (workers * 8), 1, 16)
             }
             out
         }
         // the searched files join the content cache for later searches
-        for k in start..std.num.min(next.load(std.sync.Ordering.Relaxed), files.len()) { cache.install(ix, files[k], o.max_file_size, mut reader) }
+        for k in start..std.num.min(next.load(std.sync.Ordering.Relaxed), count) { cache.install(ix, picked(cache, some, filter, k), o.max_file_size, mut reader) }
         // each worker's matches are in scan order: merge them file by file until the page is full
         let taken: Vec<u64> = Vec.filled(parts.len(), 0)
         while filled_at == std.u64.MAX {
@@ -525,9 +546,12 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
             if res.lines.matches.len() >= page_limit { filled_at = order }
         }
     }
-    res.searched = if filled_at == std.u64.MAX { files.len() } else { filled_at + 1 }
+    res.searched = if filled_at == std.u64.MAX { count } else { filled_at + 1 }
     res
 }
+
+@inline(always)
+priv fn picked(cache: ContentCache, some: [u32], filter: bool, k: u64) -> u32 { if filter { some[k] } else { cache.files[k] } }
 
 /// Searches one file and appends its matching lines (whole-file probe first, like fff).
 /// Cached files are searched in their mapping. Of the others, large ones are mapped for this

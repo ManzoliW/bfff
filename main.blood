@@ -21,7 +21,7 @@ the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints th
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, FffFs, std.tasks.PoolTasks } {
         run() catch {
             std.sys.IoError { path, kind } => {
                 std.sys.Stdio.eprintln("bfff: i/o error: $path")
@@ -169,7 +169,7 @@ priv fn warn_skipped(ix: Index) needs { std.sys.Stdio } {
     if ix.skipped > 0 { std.sys.Stdio.eprintln("bfff: ${ix.skipped} files or folders could not be read and are missing from the results") }
 }
 
-priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let ix = Index.build(f.dir)?
     let q = Query.parse(f.query, false)
     let r = search(ix, q, SearchOptions { limit: f.limit, current_file: f.current.clone(), threads: thread_count(f), lanes: f.lanes })
@@ -190,12 +190,12 @@ priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if r.total_matched == 0 { 1 } else { 0 }
 }
 
-priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let ix = Index.build(f.dir)?
     let q = Query.parse(f.query, true)
     let reader = Reader.new(ix)
     // nothing searches these files a second time
-    let cache = ContentCache.none(ix.count())
+    let cache = ContentCache.none(ix)
     // like `find`: 0 means no limit
     let page_limit = if f.limit == 0 { std.u64.MAX } else { f.limit }
     let r = grep(ix, mut cache, q, GrepOptions { page_limit, threads: thread_count(f) }, mut reader)
@@ -219,7 +219,7 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
 }
 
 /// Prints the index as `path size mtime binary`, in index order, and the build time on stderr.
-priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let ix = Index.build(args[1])?
     let took = std.perf.now_ns() - t0
@@ -235,7 +235,7 @@ priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 
 // --- reference-harness protocol ---
 
-priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let ix = Index.build(f.dir)?
     let text = std.sys.Fs.read_text(f.queries)?
     let out = std.bytes.Bytes.new()
@@ -282,12 +282,12 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks
     0
 }
 
-priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let ix = Index.build(f.dir)?
     let text = std.sys.Fs.read_text(f.queries)?
     let out = std.bytes.Bytes.new()
     let reader = Reader.new(ix)
-    let cache = ContentCache.new(ix.count())
+    let cache = ContentCache.new(ix)
     let threads = thread_count(f)
     let lines = text.lines()
     for li in 0..lines.len() {
@@ -345,8 +345,9 @@ priv fn frizbee_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
     let data = std.sys.Fs.read(args[1])?
     let needle = args[2]
     let good = true
-    let max_typos = number(args[3], mut good)
-    let plain = needle.len() > 0 && needle.len() <= 65535 && max_typos <= needle.len()
+    // every path matches a needle that may lose all its letters, so more typos change nothing
+    let max_typos = std.num.min(number(args[3], mut good), std.num.max(needle.len(), 2))
+    let plain = needle.len() > 0 && needle.len() <= 65535
     for i in 0..needle.len() { plain = plain && needle.byte(i) < 128 }
     if !good || !plain {
         std.sys.Stdio.eprintln(USAGE)
