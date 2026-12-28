@@ -123,8 +123,9 @@ def row(name, r): return f"| {name} | {r['threads']} | {ms(r['fff'])} | {ms(r['b
 
 cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine())
 data = {"cpu": cpu, "cpus": os.cpu_count(), "kernel": platform.release(), "lanes": first_line(BFFF, "lanes"),
-        "blood": first_line("blood", "--version"), "rustc": first_line("rustc", "-V"), "rounds": ROUNDS, "iters": int(ITERS), "corpora": {}}
-print(f"{cpu}, {os.cpu_count()} CPUs, Linux {data['kernel']}, SIMD layout {data['lanes']}. {data['blood']}, {data['rustc']}. "
+        "blood": first_line("blood", "--version"), "rustc": first_line("rustc", "-V"), "rounds": ROUNDS, "iters": int(ITERS), "corpora": {},
+        "allocator": "mimalloc" if b"mimalloc" in open(FFF, "rb").read() else "the system allocator"}
+print(f"{cpu}, {os.cpu_count()} CPUs, Linux {data['kernel']}, SIMD layout {data['lanes']}. {data['blood']}, {data['rustc']}, fff with {data['allocator']}. "
       f"{ROUNDS} rounds of {ITERS} timed calls.\n\nTimes are milliseconds, summed over the queries of a workload. "
       "\"Speed\" is fff's time divided by bfff's; above 1x, bfff is faster. The last column holds the middle half of the rounds.\n")
 for spec in sys.argv[1:]:
