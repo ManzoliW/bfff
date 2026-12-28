@@ -12,7 +12,11 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff index DIR
   bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet]
   bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet]
-  bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar]
+  bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
+  bfff lanes
+
+Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2: fff's fuzzy scores depend on
+the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
 """
 
 pub fn main() -> u8 {
@@ -32,6 +36,12 @@ pub fn main() -> u8 {
 
 priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "lanes" {
+        let line = std.bytes.Bytes.new()
+        line.push_str("${Lanes.detect().name()}\n")
+        std.sys.Stdio.write_out(line)?
+        return 0
+    }
     if args.len() < 2 {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -63,10 +73,11 @@ priv struct Flags {
     limit: u64 = 50
     current: str = ""
     quiet: bool = false
+    lanes: Lanes
 }
 
 priv fn parse_flags(args: Vec<str>) -> Flags {
-    let f = Flags { dir: args[1].clone() }
+    let f = Flags { dir: args[1].clone(), lanes: Lanes.detect() }
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
@@ -84,6 +95,11 @@ priv fn parse_flags(args: Vec<str>) -> Flags {
                 f.current = v.clone()
             } else if a == "--queries" {
                 f.queries = v.clone()
+            } else if a == "--lanes" {
+                match Lanes.parse(v) {
+                    .Some(l) => { f.lanes = l },
+                    .None => { f.ok = false },
+                }
             } else {
                 f.ok = false
             }
@@ -138,7 +154,7 @@ priv fn push_path(mut out: std.bytes.Bytes, ix: Index, file: u32) {
 priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let ix = Index.build(f.dir)?
     let q = Query.parse(f.query, false)
-    let r = search(ix, q, SearchOptions { limit: f.limit, current_file: f.current.clone(), threads: thread_count(f) })
+    let r = search(ix, q, SearchOptions { limit: f.limit, current_file: f.current.clone(), threads: thread_count(f), lanes: f.lanes })
     if r.unsupported.len() > 0 {
         std.sys.Stdio.eprintln("bfff: ${r.unsupported}")
         return 2
@@ -205,7 +221,7 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks
     for li in 0..lines.len() {
         let line = lines[li]
         let q = Query.parse(line, false)
-        let o = SearchOptions { limit: f.limit, current_file: f.current.clone(), threads }
+        let o = SearchOptions { limit: f.limit, current_file: f.current.clone(), threads, lanes: f.lanes }
         let r = search(ix, q, o)
         if r.unsupported.len() > 0 {
             out.push_str("U\t$line\t${r.unsupported}\n")
@@ -313,8 +329,23 @@ priv fn frizbee_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
     }
     let total = data.len()
     for i in 0..ARENA_PAD { data.push(0) }
-    let m = Matcher.new(needle, max_typos, fff_scoring(has_uppercase(needle)))
-    if args.len() > 4 && args[4] == "--scalar" { m.set_force_scalar(true) }
+    let scalar = false
+    let lanes = Lanes.detect()
+    let ai: u64 = 4
+    while ai < args.len() {
+        if args[ai] == "--scalar" {
+            scalar = true
+        } else if args[ai] == "--lanes" && ai + 1 < args.len() && Lanes.parse(args[ai + 1]) is .Some(l) {
+            lanes = l
+            ai += 1
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        ai += 1
+    }
+    let m = Matcher.new(needle, max_typos, fff_scoring(has_uppercase(needle)), lanes)
+    m.set_force_scalar(scalar)
     let x = SwScratch.new()
     let out = std.bytes.Bytes.new()
     let at: u64 = 0

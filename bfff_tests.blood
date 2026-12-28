@@ -4,19 +4,26 @@ namespace bfff
 // byte-for-byte agreement with the Rust implementation on real repositories is checked
 // separately by bench/verify.sh.
 
-priv fn match_text(needle: str, hay: str, typos: u64, scalar: bool) -> Option<Match> {
+const ALL_LANES: [Lanes; 3] = [.Avx512, .Avx512NoVbmi, .Avx2]
+
+priv fn match_bytes(needle: [u8], hay: [u8], typos: u64, scalar: bool, lanes: Lanes) -> Option<Match> {
     let arena: Vec<u8> = []
     arena.push_bytes(hay)
-    for i in 0..ARENA_PAD { arena.push(0) }
-    let m = Matcher.new(needle, typos, fff_scoring(has_uppercase(needle)))
+    // whatever follows a path in the arena must not influence its match
+    for i in 0..ARENA_PAD { arena.push(needle[i % needle.len()]) }
+    let m = Matcher.new(needle, typos, fff_scoring(has_uppercase(needle)), lanes)
     m.set_force_scalar(scalar)
     let x = SwScratch.new()
     m.match_one(mut x, arena, 0, hay.len(), 0)
 }
 
-priv fn same_match(needle: str, hay: str, typos: u64) -> bool {
-    let a = match_text(needle, hay, typos, false)
-    let b = match_text(needle, hay, typos, true)
+priv fn match_text(needle: str, hay: str, typos: u64, scalar: bool) -> Option<Match> {
+    match_bytes(needle, hay, typos, scalar, .Avx512)
+}
+
+priv fn same_match(needle: [u8], hay: [u8], typos: u64, lanes: Lanes) -> bool {
+    let a = match_bytes(needle, hay, typos, false, lanes)
+    let b = match_bytes(needle, hay, typos, true, lanes)
     match a {
         .Some(x) => match b {
             .Some(y) => x.score == y.score && x.end_col == y.end_col && x.exact == y.exact,
@@ -70,16 +77,45 @@ test "SIMD kernels agree with the scalar lane model" {
     ]
     for h in 0..hays.len() {
         for n in 0..needles.len() {
-            assert same_match(needles[n], hays[h], 2)
-            assert same_match(needles[n], hays[h], 5)
+            for l in 0..ALL_LANES.len() {
+                assert same_match(needles[n], hays[h], 2, ALL_LANES[l])
+                assert same_match(needles[n], hays[h], 5, ALL_LANES[l])
+            }
         }
     }
+}
+
+test "SIMD kernels agree with the scalar lane model on generated paths" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bytes: [u8] = "abcdefgABCDEFG012/_-. zZ"
+    for round in 0..60 {
+        let alphabet = 3 + rng.below(bytes.len() - 3)
+        let hay: Vec<u8> = []
+        for i in 0..rng.below(150) { hay.push(bytes[rng.below(alphabet)]) }
+        // needles are mostly subsequences of the path, so that most rounds reach the kernels
+        let needle: Vec<u8> = []
+        let want = 1 + rng.below(40)
+        for i in 0..hay.len() {
+            if needle.len() < want && rng.below(3) == 0 { needle.push(hay[i]) }
+        }
+        while needle.len() < 2 { needle.push(bytes[rng.below(alphabet)]) }
+        let typos = 2 + rng.below(5)
+        for l in 0..ALL_LANES.len() { assert same_match(needle, hay, typos, ALL_LANES[l]) }
+    }
+}
+
+test "the 2-typo prefilter follows the chunk width of frizbee's backend" {
+    // found by comparing 32- and 64-byte transcriptions of frizbee's prefilter on random input
+    let hay = "c--zb---------------d-----x--eafff-de---yc-c-f--gafeac--b"
+    assert match_bytes("adegcgfd", hay, 2, false, .Avx512).is_some()
+    assert match_bytes("adegcgfd", hay, 2, false, .Avx512NoVbmi).is_none()
+    assert match_bytes("adegcgfd", hay, 2, false, .Avx2).is_none()
 }
 
 test "long needles fall back from the one-plane fast path when scores pass 255" {
     let path = "src/vs/workbench/contrib/notebook/browser/services/notebookEditorServiceImpl.ts"
     assert match_text(path, path, 6, false) is .Some(m) && m.exact && m.score > 255
-    assert same_match(path, path, 6)
+    for l in 0..ALL_LANES.len() { assert same_match(path, path, 6, ALL_LANES[l]) }
 }
 
 test "query parser: fff-query-parser's own cases" {

@@ -40,6 +40,7 @@ pub struct SearchOptions {
     pub offset: u64 = 0
     pub current_file: str = ""
     pub threads: u64 = 1
+    pub lanes: Lanes
 }
 
 pub struct SearchResult {
@@ -326,7 +327,7 @@ pub struct Scorer {
     priv last_penalty: i64
 }
 
-pub fn Scorer.new(main: [u8], has_sep: bool, check_filename: bool, current: [u8], max_typos: u64, scoring: Scoring) -> Scorer {
+pub fn Scorer.new(main: [u8], has_sep: bool, check_filename: bool, current: [u8], max_typos: u64, scoring: Scoring, lanes: Lanes) -> Scorer {
     Scorer {
         main: std.slice.to_vec(main),
         has_sep,
@@ -334,7 +335,7 @@ pub fn Scorer.new(main: [u8], has_sep: bool, check_filename: bool, current: [u8]
         use_current: current.len() > 0,
         current: std.slice.to_vec(current),
         distance: Distance.new(current),
-        fname_matcher: Matcher.new(main, max_typos, scoring),
+        fname_matcher: Matcher.new(main, max_typos, scoring, lanes),
         scratch: SwScratch.new(),
         last_dir_start: std.u64.MAX,
         last_dir_len: 0,
@@ -465,10 +466,10 @@ priv fn match_span(ix: Index, mut m: Matcher, mut x: SwScratch, all: bool, ids: 
 
 /// fff's `match_path_range`: one needle over `count` candidates, on up to `threads`
 /// workers that claim ranges of 256..2048 candidates as they finish.
-priv fn match_range(ix: Index, needle: [u8], typos: u64, scoring: Scoring, all: bool, ids: [u32], by_pos: bool, count: u64, threads: u64) -> Vec<Match> needs { std.tasks.Tasks } {
+priv fn match_range(ix: Index, needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes, all: bool, ids: [u32], by_pos: bool, count: u64, threads: u64) -> Vec<Match> needs { std.tasks.Tasks } {
     let workers = std.num.min(std.num.min(threads, std.tasks.Tasks.width()), (count + 1999) / 2000)
     if count <= 2000 || workers <= 1 {
-        let m = Matcher.new(needle, typos, scoring)
+        let m = Matcher.new(needle, typos, scoring, lanes)
         let x = SwScratch.new()
         let out: Vec<Match> = []
         match_span(ix, mut m, mut x, all, ids, by_pos, 0, count, mut out)
@@ -478,7 +479,7 @@ priv fn match_range(ix: Index, needle: [u8], typos: u64, scoring: Scoring, all: 
     let chunks = (count + chunk - 1) / chunk
     let next = std.sync.Atomic.new(0u64)
     let parts: Vec<Vec<Match>> = std.tasks.run_workers(workers) { _w =>
-        let m = Matcher.new(needle, typos, scoring)
+        let m = Matcher.new(needle, typos, scoring, lanes)
         let x = SwScratch.new()
         let out: Vec<Match> = []
         while true {
@@ -556,7 +557,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     let first: u64 = if reverse_pair { 1 } else { 0 }
     let first_typos = if reverse_pair { std.num.min(max_typos, q.parts[valid[1]].len()) } else { max_typos }
 
-    let matches = match_range(ix, q.parts[valid[first]], first_typos, scoring, all, work, false, wn, o.threads)
+    let matches = match_range(ix, q.parts[valid[first]], first_typos, scoring, o.lanes, all, work, false, wn, o.threads)
 
     if valid.len() > 1 {
         let total_parts = valid.len().to_u32()
@@ -567,7 +568,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             // match only the survivors of the previous round, addressed by position
             let ids: Vec<u32> = Vec.with_capacity(matches.len())
             for j in 0..matches.len() { ids.push(matches[j].index) }
-            let sub = match_range(ix, part, typos, scoring, false, ids, true, ids.len(), o.threads)
+            let sub = match_range(ix, part, typos, scoring, o.lanes, false, ids, true, ids.len(), o.threads)
             if sub.len() == 0 { return empty_result("") }
             let next: Vec<Match> = Vec.with_capacity(sub.len())
             for j in 0..sub.len() {
@@ -595,7 +596,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         let next = std.sync.Atomic.new(0u64)
         let found: [Match] = matches
         let tops: Vec<Vec<Hit>> = std.tasks.run_workers(workers) { _w =>
-            let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring)
+            let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring, o.lanes)
             let local = TopK.new(keep)
             while true {
                 let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -611,7 +612,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             for j in 0..tops[i].len() { top.push(ix, tops[i][j]) }
         }
     } else {
-        let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring)
+        let scorer = Scorer.new(main, has_sep, check_filename, current, max_typos, scoring, o.lanes)
         for j in 0..matches.len() {
             top.push(ix, scorer.score(ix, matches[j]))
         }
