@@ -601,3 +601,47 @@ test "smart case: an uppercase letter of any alphabet makes a grep case-sensitiv
     for t in ["a B", "Écran", "cafÉ", "Ωmega", "Жук"] { assert any_uppercase(t) }
     for t in ["", "ab 1_", "écran", "café ß", "ωmega", "жук", "日本語"] { assert !any_uppercase(t) }
 }
+
+test "literal finder: repetitive text and needles, where candidates fail late" {
+    let rng = std.rand.seeded(11)
+    for round in 0..60 {
+        // a short unit repeated, with a few bytes changed
+        let unit = 1 + rng.below(4)
+        let hay: Vec<u8> = []
+        for i in 0..20000 + rng.below(20000) { hay.push("abAc".byte(i % unit)) }
+        for i in 0..rng.below(6) { hay[rng.below(hay.len())] = 'b' }
+        let n = 33 + rng.below(3000)
+        let at = rng.below(hay.len() - n)
+        let needle: Vec<u8> = []
+        for i in 0..n { needle.push(hay[at + i]) }
+        // mostly absent: the last byte is different
+        if rng.below(3) != 0 { needle[n - 1] = 'x' }
+        let f = Finder.new(needle, rng.below(2) == 0)
+        let from = rng.below(at + 1)
+        let hit = f.find(hay, from, hay.len())
+        assert hit == f.find_steadily(hay, from, hay.len())
+        assert hit <= at || needle[n - 1] == 'x'
+    }
+}
+
+test "very many words: the same page as the whole ranking" {
+    let q = ""
+    for i in 0..40 { q.push(if i % 2 == 0 { "ab " } else { "src " }) }
+    let paths: Vec<Vec<u8>> = []
+    let mtimes: Vec<u64> = []
+    for i in 0..300 {
+        let p: Vec<u8> = []
+        p.push_bytes("src/ab${i % 7}/cab${i}/abs.ts")
+        paths.push(p)
+        mtimes.push(i % 5)
+    }
+    let ix = index_of(paths, mtimes)
+    let query = Query.parse(q, false)
+    provide { std.tasks.PoolTasks } {
+        let all = search(ix, query, SearchOptions { limit: 0, lanes: .Avx2 })
+        let page = search(ix, query, SearchOptions { limit: 20, lanes: .Avx2 })
+        assert all.hits.len() == 300
+        assert page.hits.len() == 20
+        for i in 0..20 { assert page.hits[i].file == all.hits[i].file && page.hits[i].total == all.hits[i].total }
+    }
+}

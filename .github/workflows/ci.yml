@@ -32,6 +32,8 @@ jobs:
           ./bfff-bin find . "serch.blod"
           ./bfff-bin find . "serch.blod" | grep -q "search.blood"
           ./bfff-bin grep . "fn Index.build" | grep -q "index.blood:"
+      - name: Hostile folder trees, files and queries
+        run: bash bench/hostile.sh ./bfff-bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bfff-linux-x86_64

@@ -22,11 +22,13 @@ More robust:
 
 - `find` and `grep` print control characters in names and lines as `\xNN`.
 - A huge sparse `.blp` file no longer exhausts memory, and a named pipe cannot block a search.
-- Files and folders that cannot be read are reported.
+- Files and folders that cannot be read are counted and reported, also when a file only turns out to be unreadable during a grep.
+- `grep --limit 0` shows every matching line. It used to stop at 200 per file.
 - Extreme `--limit` values work.
+- Queries of thousands of words, and long repetitive grep patterns that almost match everywhere, no longer take seconds.
 - The package declares its capabilities, so the compiler refuses network and process access in its code.
 
-Other: CI runs the complete comparison with fff, `bench/fuzz_index.py` compares the index on random folder trees, and `bench/bench.py` alternates the programs and reports the spread.
+Other: CI runs the complete comparison with fff and `bench/hostile.sh`, a set of folder trees, files and queries made to crash, hang or mislead bfff; `bench/fuzz_index.py` compares the index on random folder trees; and `bench/bench.py` alternates the programs and reports the spread.
 
 ## 0.1.0 - 2026-12-28
 

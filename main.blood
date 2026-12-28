@@ -15,7 +15,8 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
 
---limit defaults to 50; 0 means every result.
+--limit defaults to 50; 0 means every result. A grep that reaches its limit still finishes the
+file it is in, and shows at most 200 lines per file unless the limit is 0.
 Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2: fff's fuzzy scores depend on
 the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
 """
@@ -196,9 +197,13 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
     let reader = Reader.new(ix)
     // nothing searches these files a second time
     let cache = ContentCache.none(ix)
-    // like `find`: 0 means no limit
-    let page_limit = if f.limit == 0 { std.u64.MAX } else { f.limit }
-    let r = grep(ix, mut cache, q, GrepOptions { page_limit, threads: thread_count(f) }, mut reader)
+    let o = GrepOptions { page_limit: f.limit, threads: thread_count(f) }
+    if f.limit == 0 {
+        // like `find`: 0 means no limit
+        o.page_limit = std.u64.MAX
+        o.max_matches_per_file = 0
+    }
+    let r = grep(ix, mut cache, q, o, mut reader)
     ContentCache.close(move cache)
     if r.unsupported.len() > 0 {
         std.sys.Stdio.eprintln("bfff: ${r.unsupported}")
@@ -214,7 +219,11 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
     }
     std.sys.Stdio.write_out(out)?
     warn_skipped(ix)
-    std.sys.Stdio.eprintln("${r.lines.matches.len()} matching lines in ${r.files_with_matches} files (${r.searched} of ${r.filtered} candidate files searched)")
+    // (when the page fills early, the unreadable files may lie beyond the ones it counts)
+    let searched = if r.searched == r.filtered { std.u64.saturating_sub(r.searched, r.lines.unreadable) } else { r.searched }
+    if r.lines.unreadable > 0 { std.sys.Stdio.eprintln("bfff: ${r.lines.unreadable} files could not be read and were not searched") }
+    if f.limit == 0 && r.lines.matches.len() >= MAX_PAGE_LIMIT { std.sys.Stdio.eprintln("bfff: stopped after ${r.lines.matches.len()} lines; there may be more") }
+    std.sys.Stdio.eprintln("${r.lines.matches.len()} matching lines in ${r.files_with_matches} files (${searched} of ${r.filtered} candidate files searched)")
     if r.lines.matches.len() == 0 { 1 } else { 0 }
 }
 

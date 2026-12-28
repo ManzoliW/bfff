@@ -13,6 +13,7 @@ pub const MAX_GREP_FILE_SIZE: u64 = 10485760
 @derive(Copy)
 pub struct GrepOptions {
     pub page_limit: u64 = 50
+    /// 0 means no limit.
     pub max_matches_per_file: u64 = 200
     /// At most `MAX_GREP_FILE_SIZE`.
     pub max_file_size: u64 = MAX_GREP_FILE_SIZE
@@ -44,10 +45,12 @@ pub struct GrepLines {
     pub matches: Vec<GrepMatch>
     pub text: Vec<u8>
     pub spans: Vec<u32>
+    /// Files that could not be opened or read.
+    pub unreadable: u64
 }
 
 pub fn GrepLines.new() -> GrepLines {
-    GrepLines { matches: [], text: [], spans: [] }
+    GrepLines { matches: [], text: [], spans: [], unreadable: 0 }
 }
 
 pub fn GrepLines.line(g: GrepLines, m: GrepMatch) -> [u8] {
@@ -103,7 +106,7 @@ const FRESH_MMAP_THRESHOLD: u64 = 262144
 /// Files searched before the first fork of a parallel search.
 const FILES_BEFORE_FORK: u64 = 32
 /// Keeps the 32-bit offsets into `GrepLines` valid: a line has at most 512 bytes and spans.
-const MAX_PAGE_LIMIT: u64 = 4000000
+pub const MAX_PAGE_LIMIT: u64 = 4000000
 
 /// One worker's reusable buffers: the path being opened and the contents read.
 pub struct Reader {
@@ -247,7 +250,14 @@ pub struct Finder {
     priv head: [u8; 32]
     priv head_case: [u8; 32]
     priv head_bits: u32
+    /// For `find_steadily`: for each prefix of the needle, the length of its longest proper prefix
+    /// that is also its suffix.
+    priv back: Vec<u32>
 }
+
+/// Bytes that `scan` may compare in vain before it hands over to `find_steadily`, on top of four
+/// per byte scanned.
+const WASTE_ALLOWED: u64 = 16384
 
 pub fn Finder.new(pattern: [u8], fold: bool) -> Finder {
     let needle: Vec<u8> = Vec.with_capacity(pattern.len())
@@ -281,38 +291,66 @@ pub fn Finder.new(pattern: [u8], fold: bool) -> Finder {
             case[k] = case_bit(byte[k], fold)
         }
     }
-    Finder { needle, fold, at, byte, case, head, head_case, head_bits }
+    let back: Vec<u32> = [0]
+    let k: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        while k > 0 && needle[i] != needle[k] { k = back[k - 1].to_u64() }
+        if needle[i] == needle[k] { k += 1 }
+        back.push(k.to_u32())
+        i += 1
+    }
+    Finder { needle, fold, at, byte, case, head, head_case, head_bits, back }
 }
 
 priv fn case_bit(b: u8, fold: bool) -> u8 { if fold && b >= 'a' && b <= 'z' { 0x20 } else { 0 } }
 
 pub fn Finder.len(f: Finder) -> u64 { f.needle.len() }
 
-/// Whether the needle occurs at `hay[at..]`, which has room for it.
+/// How many of the needle's bytes had to be compared to see that it does not occur at
+/// `hay[at..]`, which has room for it, or the needle's length if it does.
 @overflow(wrap)
-priv fn Finder.holds(f: Finder, hay: [u8], at: u64) -> bool {
+priv fn Finder.compare(f: Finder, hay: [u8], at: u64) -> u64 {
     let n = f.needle.len()
     let i: u64 = 0
     if hay.len() - at >= 32 {
         let x = std.simd.u8x32.load(hay, at) | std.simd.u8x32.from_array(f.head_case)
         let same = (x == std.simd.u8x32.from_array(f.head)).bitmask()
-        if (same & f.head_bits) != f.head_bits { return false }
+        if (same & f.head_bits) != f.head_bits { return 0 }
         i = 32
     }
     while i < n {
-        if (if f.fold { lower(hay[at + i]) } else { hay[at + i] }) != f.needle[i] { return false }
+        if (if f.fold { lower(hay[at + i]) } else { hay[at + i] }) != f.needle[i] { return i }
         i += 1
     }
-    true
+    n
+}
+
+/// The first match in `hay[from..to]`, or `to`, in time that does not depend on the needle
+/// (Knuth, Morris and Pratt). Slower than `scan`, which hands over to it when candidates keep
+/// failing late, as with `abab...bb` in a file full of `ab`.
+pub fn Finder.find_steadily(f: Finder, hay: [u8], from: u64, to: u64) -> u64 {
+    let n = f.needle.len()
+    let k: u64 = 0
+    for at in from..to {
+        let c = if f.fold { lower(hay[at]) } else { hay[at] }
+        while k > 0 && f.needle[k] != c { k = f.back[k - 1].to_u64() }
+        if f.needle[k] == c { k += 1 }
+        if k == n { return at + 1 - n }
+    }
+    to
 }
 
 /// The first of the candidates `base + bit` in `mask` where the needle occurs, or `u64.MAX`.
+/// Adds the bytes compared in vain to `wasted`.
 @overflow(wrap)
-priv fn Finder.verify(f: Finder, hay: [u8], base: u64, mask: u64) -> u64 {
+priv fn Finder.verify(f: Finder, hay: [u8], base: u64, mask: u64, mut wasted: u64) -> u64 {
     let m = mask
     while m != 0 {
         let at = base + m.trailing_zeros()
-        if f.holds(hay, at) { return at }
+        let same = f.compare(hay, at)
+        if same == f.needle.len() { return at }
+        wasted += same
         m = m & (m - 1)
     }
     std.u64.MAX
@@ -330,7 +368,7 @@ priv fn Finder.scan(f: Finder, hay: [u8], from: u64, to: u64, fold: bool) -> u64
     if starts < 32 {
         let i: u64 = 0
         while i < starts {
-            if (a[i] | f.case[0]) == f.byte[0] && (b[i] | f.case[1]) == f.byte[1] && f.holds(hay, from + i) { return from + i }
+            if (a[i] | f.case[0]) == f.byte[0] && (b[i] | f.case[1]) == f.byte[1] && f.compare(hay, from + i) == f.needle.len() { return from + i }
             i += 1
         }
         return to
@@ -341,25 +379,27 @@ priv fn Finder.scan(f: Finder, hay: [u8], from: u64, to: u64, fold: bool) -> u64
     let ca = std.simd.u8x32.splat(f.case[0])
     let cb = std.simd.u8x32.splat(f.case[1])
     let cc = std.simd.u8x32.splat(f.case[2])
+    let wasted: u64 = 0
     let i: u64 = 0
     while starts - i >= 64 {
         let lo = probe_block(a, b, c, i, va, vb, vc, ca, cb, cc, fold)
         let hi = probe_block(a, b, c, i + 32, va, vb, vc, ca, cb, cc, fold)
         if (lo | hi).bitmask() != 0 {
-            let hit = f.verify(hay, from + i, lo.bitmask().to_u64() | (hi.bitmask().to_u64() << 32))
+            let hit = f.verify(hay, from + i, lo.bitmask().to_u64() | (hi.bitmask().to_u64() << 32), mut wasted)
             if hit != std.u64.MAX { return hit }
+            if wasted > WASTE_ALLOWED + 4 * i { return f.find_steadily(hay, from + i + 64, to) }
         }
         i += 64
     }
     // up to 63 starts are left: one block, then one that ends with the last start and overlaps
     if starts - i >= 32 {
-        let hit = f.verify(hay, from + i, probe_block(a, b, c, i, va, vb, vc, ca, cb, cc, fold).bitmask().to_u64())
+        let hit = f.verify(hay, from + i, probe_block(a, b, c, i, va, vb, vc, ca, cb, cc, fold).bitmask().to_u64(), mut wasted)
         if hit != std.u64.MAX { return hit }
         i += 32
     }
     if i < starts {
         let last = starts - 32
-        let hit = f.verify(hay, from + i, probe_block(a, b, c, last, va, vb, vc, ca, cb, cc, fold).bitmask().to_u64() >> (i - last))
+        let hit = f.verify(hay, from + i, probe_block(a, b, c, last, va, vb, vc, ca, cb, cc, fold).bitmask().to_u64() >> (i - last), mut wasted)
         if hit != std.u64.MAX { return hit }
     }
     to
@@ -538,6 +578,7 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         }
         // the searched files join the content cache for later searches
         for k in start..std.num.min(next.load(std.sync.Ordering.Relaxed), count) { cache.install(ix, picked(cache, some, filter, k), o.max_file_size, mut reader) }
+        for i in 0..parts.len() { res.lines.unreadable += parts[i].unreadable }
         // each worker's matches are in scan order: merge them file by file until the page is full
         let taken: Vec<u64> = Vec.filled(parts.len(), 0)
         while filled_at == std.u64.MAX {
@@ -584,19 +625,25 @@ priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, o
                 let closed = try std.ReadMap.close(move m)
                 let _ = closed.is_ok()
             },
-            .Err(_) => {},
+            .Err(_) => { out.unreadable += 1 },
         }
         return
     }
     let opened = try reader.open(ix, file)
     let fd = match move opened {
         .Ok(fd) => fd,
-        .Err(_) => return,
+        .Err(_) => {
+            out.unreadable += 1
+            return
+        },
     }
     reader.data.clear()
     let got = try std.sys.Fs.read_at(fd, 0, ix.size[fi], mut reader.data)
     std.sys.Fs.close_quiet(move fd)
-    if got.is_err() { return }
+    if got.is_err() {
+        out.unreadable += 1
+        return
+    }
     search_bytes(finder, reader.data, max_matches, file, order, owner, mut out)
 }
 

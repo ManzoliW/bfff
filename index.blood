@@ -138,6 +138,9 @@ priv fn WalkPart.sort(mut p: WalkPart) {
 
 /// Folders waiting for a worker. A worker walks its folder to the end, but gives away the
 /// folders it meets whenever fewer than `spare` are waiting.
+///
+/// Starting a walk costs time for every folder above it, so folders are given away only in the
+/// top `SHARED_LEVELS` levels: with no limit, a chain of nested folders takes cubic time.
 priv struct Hunt {
     folders: std.sync.Channel<str>
     waiting: std.sync.Atomic<u64>
@@ -145,6 +148,11 @@ priv struct Hunt {
     open: std.sync.Atomic<u64>
     spare: u64
 }
+
+priv const SHARED_LEVELS: u64 = 32
+/// The limit for the walks that list only their own folder (`list_only` in `walk_folder`). The
+/// user's own ignore rules do not reach a repository nested deeper than this.
+priv const LISTED_LEVELS: u64 = 128
 
 /// What `path` is after following it if it is a symbolic link.
 priv fn followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -236,11 +244,13 @@ priv fn walk_folder(root: str, resolved: str, folder: str, git: bool, global: Gl
         prefix.push_bytes(folder)
         prefix.push('/')
     }
+    let above: u64 = if folder.len() == 0 { 0 } else { std.bytes.count_byte(folder, '/') + 1 }
+    let last: u64 = 0
     // the open folders from `folder` down to the one being listed
     let at: Vec<u32> = [part.add_folder(prefix, "")]
     while true {
         // the walk reads its depth limit at every step; at 1 it lists folders without entering them
-        let give = list_only || hunt.waiting.load(std.sync.Ordering.Relaxed) < hunt.spare
+        let give = if list_only { above < LISTED_LEVELS } else { above + last < SHARED_LEVELS && hunt.waiting.load(std.sync.Ordering.Relaxed) < hunt.spare }
         w.opts.max_depth = if give { 1 } else { 0 }
         let e = match w.next() {
             .Some(e) => e,
@@ -248,6 +258,7 @@ priv fn walk_folder(root: str, resolved: str, folder: str, git: bool, global: Gl
         }
         let rel: [u8] = e.rel
         if rel.len() == 0 { continue }
+        last = e.depth
         // lengths are 16-bit, and positions 32-bit
         if prefix.len() + rel.len() > 65534 || part.paths.len() + part.names.len() > 0x7FFF_FFFF {
             part.skipped += 1
@@ -268,7 +279,13 @@ priv fn walk_folder(root: str, resolved: str, folder: str, git: bool, global: Gl
             continue
         }
         if !(e.kind is .File) { continue }
-        let st = std.sys.Fs.stat(e.path) catch { std.sys.IoError { .. } => continue }
+        let st = std.sys.Fs.stat(e.path) catch {
+            std.sys.IoError { kind, .. } => {
+                // deleted since the walk listed it, or out of reach
+                if !(kind is .NotFound) { part.skipped += 1 }
+                continue
+            },
+        }
         // replaced since the walk listed it
         if !(st.kind is .File) { continue }
         let name: [u8] = e.name

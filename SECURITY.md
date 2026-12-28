@@ -13,7 +13,7 @@ Please report privately: on this repository's **Security** tab, choose **Report 
 bfff reads folder trees, files and queries it does not control. These are in scope when any of them can cause it:
 
 - a crash (a Blood trap, exit code 101, or a signal), a hang, or memory use out of proportion to the input
-- reading or printing files outside the folder given on the command line
+- printing contents of files outside the folder given on the command line, or reading any there other than ignore files and git's own files
 - output of `find` or `grep` that forges result lines or controls the terminal
 - wrong or missing results caused by hostile names or contents
 
@@ -22,11 +22,12 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 ## What bfff does about hostile trees
 
 - `package.blood` limits the program to files, environment variables, its own output and threads. If its Blood code tried to use the network or start a process, it would not compile.
-- Symbolic links are not followed, neither to folders nor to files.
+- Symbolic links are not followed, neither to folders nor to files. The one exception is `.git`: a link, or a `gitdir:` file, can name a repository elsewhere, and its ignore rules are then read.
 - Files are opened without blocking and checked to be regular files, so a named pipe cannot hang a search.
 - `find` and `grep` print control characters in names and lines as `\xNN`.
 - Files over 10 MiB are not searched, and binary detection reads at most 4 KiB of a file.
 - Files and folders that cannot be read are counted and reported, not skipped silently.
+- `bench/hostile.sh` runs bfff on trees, files and queries made to crash, hang or mislead it, and CI runs that script on every change.
 
 ## Limits you should know
 

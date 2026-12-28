@@ -550,9 +550,14 @@ priv const STARTS_WITH: u16 = 32768
 /// The files that match so far.
 priv struct Matches {
     cands: Vec<Cand>
-    /// The bounds of each candidate's parts so far, in matching order.
+    /// The bounds of each candidate's parts so far, in matching order. With more than
+    /// `MANY_PARTS` parts only the last one's, which nobody reads.
     parts: Vec<u16>
 }
+
+/// Looking at every part's bound before scoring takes time quadratic in the number of parts. A
+/// query with more parts than this scores each candidate that its combined bound lets through.
+priv const MANY_PARTS: u64 = 16
 
 /// fff averages the scores of a multi-part query after each part. Never decreases when a score
 /// grows, so applied to bounds it gives a bound.
@@ -711,11 +716,15 @@ priv fn Judge.new(q: Query, order: [u64], typos: [u64], swapped: bool, has_sep: 
 /// Ranks candidates `lo..hi` except the ones before `seed_end` with a guess of at least
 /// `seed_guess`, which are already in.
 priv fn Judge.rank_span(mut j: Judge, ix: Index, cands: [Cand], bounds: [u16], lo: u64, hi: u64, seed_end: u64, seed_guess: u32, mut top: TopK) {
+    let width = row_width(j.matchers.len())
     for k in lo..hi {
         if k < seed_end && cands[k].guess.to_u32() >= seed_guess { continue }
-        j.rank(ix, cands[k], bounds[k * j.matchers.len()..(k + 1) * j.matchers.len()], mut top)
+        j.rank(ix, cands[k], bounds[k * width..(k + 1) * width], mut top)
     }
 }
+
+/// How many bounds `Matches.parts` has per candidate.
+priv fn row_width(parts: u64) -> u64 { if parts > MANY_PARTS { 1 } else { parts } }
 
 /// The highest guess that at least `keep` candidates reach (guesses past 1023 count as 1023).
 priv fn guess_reached_by(cands: [Cand], keep: u64) -> u32 {
@@ -773,6 +782,11 @@ priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, bounds: [u16], mut top: 
     if !top.admits(ix, file, most + most * bonuses.coverage / 100 + std.num.max(bonuses.full(most), most * 5 / 100)) { return }
 
     j.found.clear()
+    if parts > MANY_PARTS {
+        for k in 0..parts { j.found.push(Probe { score: UNBOUNDED, known: false, end_col: 0, exact: false, score_from: UNBOUNDED }) }
+        j.score_fully(ix, file, mut top)
+        return
+    }
     for k in 0..parts {
         let score = bounds[k].to_u32()
         if (bounds[k] & STARTS_WITH) != 0 && score != UNBOUNDED {
@@ -811,7 +825,16 @@ priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, bounds: [u16], mut top: 
         if k == anchor { j.named = if named == NO_MATCH { NO_MATCH } else if p.score_from == NO_MATCH { NO_MATCH } else { std.num.min(named, p.score_from) } }
         if !j.in_reach(ix, file, mut bonuses, top) { return }
     }
+    j.score_fully(ix, file, mut top)
+}
 
+/// Scores a candidate exactly, with Smith-Waterman for the parts that `found` does not know, and
+/// offers it to `top`.
+priv fn Judge.score_fully(mut j: Judge, ix: Index, file: u32, mut top: TopK) {
+    let fi = file.to_u64()
+    let start = ix.start[fi].to_u64()
+    let len = ix.len[fi].to_u64()
+    let parts = j.matchers.len()
     let acc = Match { index: file, score: 0, end_col: 0, exact: false }
     for k in 0..parts {
         let p = j.found[k]
@@ -906,7 +929,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     let found = scan_part(ix, q.parts[order[0]], typos[0], scoring, o.lanes, Pool { files: work, prev: none, prev_parts: [], done: 0, parts: 0 }, wn, o.threads)
     for k in 1..order.len() {
         if found.cands.len() == 0 { break }
-        let next = scan_part(ix, q.parts[order[k]], typos[k], scoring, o.lanes, Pool { files: [], prev: found.cands, prev_parts: found.parts, done: k, parts: order.len().to_u32() }, found.cands.len(), o.threads)
+        let next = scan_part(ix, q.parts[order[k]], typos[k], scoring, o.lanes, Pool { files: [], prev: found.cands, prev_parts: found.parts, done: if order.len() > MANY_PARTS { 0 } else { k }, parts: order.len().to_u32() }, found.cands.len(), o.threads)
         found = next
     }
     if found.cands.len() == 0 { return empty_result("") }
@@ -927,9 +950,10 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     if keep < count {
         seed_guess = guess_reached_by(cands, keep)
         let left = std.num.max(keep * 2, 64)
+        let width = row_width(order.len())
         while seed_end < count && left > 0 {
             if cands[seed_end].guess.to_u32() >= seed_guess {
-                judge.rank(ix, cands[seed_end], bounds[seed_end * order.len()..(seed_end + 1) * order.len()], mut top)
+                judge.rank(ix, cands[seed_end], bounds[seed_end * width..(seed_end + 1) * width], mut top)
                 left -= 1
             }
             seed_end += 1
