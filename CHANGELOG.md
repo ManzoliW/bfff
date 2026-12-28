@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-28
 
 New: a content index, so that a grep reads only the files that can match. The output stays the same.
 
