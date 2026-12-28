@@ -381,15 +381,16 @@ pub fn mix(h: u64, x: u64) -> u64 {
 }
 
 pub fn hash_bytes(text: [u8]) -> u64 {
-    let h = mix(1, text.len())
+    let n = text.len()
+    let h = mix(1, n)
     let i: u64 = 0
-    while i < text.len() {
-        let x: u64 = 0
-        for k in i..std.num.min(i + 8, text.len()) { x = (x << 8) | text[k].to_u64() }
-        h = mix(h, x)
+    while i + 8 <= n {
+        h = mix(h, word_at(text, i))
         i += 8
     }
-    h
+    let x: u64 = 0
+    for k in i..n { x = (x << 8) | text[k].to_u64() }
+    mix(h, x)
 }
 
 /// Without the device number, which can be another one after a restart.
@@ -432,7 +433,7 @@ priv fn build_index(root: str, stamped: bool) -> Index needs { std.sys.Fs, std.s
         spare: if workers > 1 { workers } else { 0 },
     }
     let _ = hunt.folders.send("")
-    let parts: Vec<WalkPart> = std.tasks.run_workers(workers) { w =>
+    let parts: Vec<WalkPart> = std.tasks.run_workers(workers) { _w =>
         let part = WalkPart { paths: [], folders: [], names: [], files: [], stamps: [], stamped, skipped: 0 }
         while true {
             let folder = hunt.folders.recv() catch { std.sync.ChannelClosed { .. } => break }
@@ -492,6 +493,7 @@ priv fn build_index(root: str, stamped: bool) -> Index needs { std.sys.Fs, std.s
             let part = parts[order[o].0.to_u64()]
             let folder = part.folders[order[o].1.to_u64()]
             let path = part.path(folder)
+            let dir = if stamped { hash_bytes(path) } else { 0 }
             for k in folder.first.to_u64()..(folder.first + folder.count).to_u64() {
                 let f = part.files[k]
                 let indexable = !f.binary && f.size > 0 && f.size <= MAX_INDEXABLE_FILE_SIZE
@@ -510,7 +512,7 @@ priv fn build_index(root: str, stamped: bool) -> Index needs { std.sys.Fs, std.s
                 ix.binary.push(f.binary)
                 if stamped {
                     let (seen, changed) = part.stamps[f.stamp.to_u64()]
-                    ix.stamp.push(mix(mix(hash_bytes(path), hash_bytes(part.name(f))), seen))
+                    ix.stamp.push(mix(mix(dir, hash_bytes(part.name(f))), seen))
                     ix.changed.push(changed)
                 }
                 ix.arena.push_bytes(path)

@@ -674,9 +674,9 @@ test "content index: rules out exactly the files without all of the pattern's gr
                 known += 1
             }
             texts.push(text)
-            if at % 64 == 63 || at + 1 == count { builder.flush(at >> 6) }
+            if at % 32 == 31 || at + 1 == count { builder.flush(at / 32) }
         }
-        let c = ContentIndex { blocks: [builder.finish(known, unknown)], map: Vec.new_linear(), places: [], place_of: [] }
+        let c = ContentIndex { blocks: [builder.finish(known, unknown, (count + 31) / 32)], map: Vec.new_linear(), places: [], place_of: [] }
         for g in 0..GROUPS { kinds[c.blocks[0][KINDS_AT + g].to_u64()] = true }
         for q in 0..60 {
             let from = texts[rng.below(count)]
@@ -691,7 +691,7 @@ test "content index: rules out exactly the files without all of the pattern's gr
             if rng.below(5) == 0 { pattern.push('~') }
             let may = c.candidates(pattern)
             let groups: Vec<u64> = []
-            for i in 2..pattern.len() { groups.push(group_of(lower(pattern[i - 2]).to_u32() | (lower(pattern[i - 1]).to_u32() << 8) | (lower(pattern[i]).to_u32() << 16))) }
+            for i in 2..pattern.len() { groups.push(group_of(lower(pattern[i - 2]), lower(pattern[i - 1]), lower(pattern[i]))) }
             if groups.len() == 0 {
                 assert may.len() == 0
                 continue
@@ -707,7 +707,7 @@ test "content index: rules out exactly the files without all of the pattern's gr
                     if (unknown[at >> 6] >> (at & 63)) & 1 == 0 {
                         for i in 2..t.len() {
                             if t[i] == '\n' || t[i - 1] == '\n' || t[i - 2] == '\n' { continue }
-                            if group_of(lower(t[i - 2]).to_u32() | (lower(t[i - 1]).to_u32() << 8) | (lower(t[i]).to_u32() << 16)) == groups[k] { found = true }
+                            if group_of(lower(t[i - 2]), lower(t[i - 1]), lower(t[i])) == groups[k] { found = true }
                         }
                     }
                     if found { n += 1 }
@@ -741,9 +741,9 @@ test "content index: long gaps and the limit between gap lists and bitmaps" {
             } else {
                 builder.add(at, "abc")
             }
-            if at % 64 == 63 { builder.flush(at >> 6) }
+            if at % 32 == 31 { builder.flush(at / 32) }
         }
-        let c = ContentIndex { blocks: [builder.finish(1024, [0; 16])], map: Vec.new_linear(), places: [], place_of: [] }
+        let c = ContentIndex { blocks: [builder.finish(1024, [0; 16], 32)], map: Vec.new_linear(), places: [], place_of: [] }
         let may = c.candidates("XYZ")
         let found: Vec<u64> = []
         for at in 0..1024 {
@@ -752,4 +752,41 @@ test "content index: long gaps and the limit between gap lists and bitmaps" {
         assert std.slice.eq(found, at_of)
         ContentIndex.close(move c)
     }
+}
+
+// The hot paths allocate nothing and copy no buffer. The budgets are on wrappers: on the
+// functions themselves they would stop inlining.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lean_scan(mut s: Scanner, hay: [u8], at: [u32], len: [u32], chunks: u64) { s.scan_batch(hay, at, len, chunks) }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lean_push(mut t: TopK, ix: Index, h: Hit) { t.push(ix, h) }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lean_add(mut b: BlockBuilder, at: u64, text: [u8]) {
+    b.add(at, text)
+    if at % 32 == 31 { b.flush(at / 32) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lean_find(f: Finder, hay: [u8]) -> u64 { f.find(hay, 0, hay.len()) }
+
+test "the hot paths allocate nothing" {
+    let path: [u8] = "src/vs/base/common_Event.ts"
+    let hay: Vec<u8> = []
+    for i in 0..(BATCH * 64 + ARENA_PAD) { hay.push(path[i % path.len()]) }
+    let at: Vec<u32> = []
+    for l in 0..BATCH { at.push((l * 64).to_u32()) }
+    let len: Vec<u32> = Vec.filled(BATCH, 60)
+    let s = Scanner.new("event", 2, fff_scoring(false), ALL_LANES[0])
+    lean_scan(mut s, hay, at, len, 2)
+
+    let ix = index_with_mtimes([3, 1, 2, 2, 1, 3, 0, 9])
+    let top = TopK.new(3)
+    for f in 0..8 { lean_push(mut top, ix, Hit { file: f.to_u32(), total: (f * 5 % 7).to_i64(), base: 0, filename_bonus: 0, distance_penalty: 0, current_file_penalty: 0, path_alignment_bonus: 0, match_type: .Frecency }) }
+    assert top.page(ix, 0).len() == 3
+
+    let b = BlockBuilder.new()
+    for f in 0..64 { lean_add(mut b, f, hay) }
+    assert lean_find(Finder.new("no such text", true), hay) >= hay.len()
 }

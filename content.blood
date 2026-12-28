@@ -21,9 +21,7 @@ namespace bfff
 
 pub const BLOCK_FILES: u64 = 1024
 const BLOCK_WORDS: u64 = 16
-const GROUP_BITS: u32 = 14
 const GROUPS: u64 = 16384
-const GROUP_WORDS: u64 = 256
 
 // A block is one run of bytes:
 //   128      a bitmap of the files whose contents are not known, which are always candidates
@@ -51,43 +49,38 @@ pub linear struct ContentIndex {
 
 const NO_PLACE: u32 = 4294967295
 
-/// The group of a run, whose first byte is in the lowest bits. The multiplier spreads all three
-/// bytes over the top bits.
+/// The group of the run `a b c`: a multiplicative hash in 16 bits, so that a vector holds 16.
+/// (Other factors were tried on real files: they filter up to 40% worse.)
 @inline(always)
 @overflow(wrap)
-fn group_of(run: u32) -> u64 { (((run << 8) * SPREAD) >> (32 - GROUP_BITS)).to_u64() }
+fn group_of(a: u8, b: u8, c: u8) -> u64 { (((a.to_u16() | (b.to_u16() << 8)) * PAIR + c.to_u16() * THIRD) >> 2).to_u64() }
 
-const SPREAD: u32 = 0x9E3779B1
+const PAIR: u16 = 0x9E37
+const THIRD: u16 = 0xC2B3
 
 /// Sets the flags of the groups that `text`, which is lower-cased, has. Runs with a newline set
-/// flag `GROUPS`, which means nothing.
+/// flags from 0xFF00 on, which mean nothing.
 @overflow(wrap)
-priv fn mark_groups(text: [u8], mut flags: [u8; 32768]) {
+priv fn mark_groups(text: [u8], mut flags: [u8; 65536]) {
     let i: u64 = 0
-    let spread = std.simd.u32x8.splat(SPREAD)
-    let none = std.simd.u32x8.splat(GROUPS.to_u32())
-    let newlines = std.simd.u32x8.splat(0x0A0A0A00)
-    let ones = std.simd.u32x8.splat(0x01010101)
-    let tops = std.simd.u32x8.splat(0x80808080)
-    let low = std.simd.u32x8.splat(0xFF)
-    // the 32 runs that begin in these 32 bytes, in four vectors of every fourth run
+    let nl = std.simd.u8x32.splat('\n')
+    let low = std.simd.u16x16.splat(0x00FF)
+    let pair = std.simd.u16x16.splat(PAIR)
+    let third = std.simd.u16x16.splat(THIRD)
+    // the 32 runs that begin in these 32 bytes: those at even places, then those at odd places
     while i + 35 <= text.len() {
-        for k in 0..4 {
-            let run = std.simd.u32x8.load(text, i + k) << 8
-            // a byte of `x` is zero where the run has a newline
-            let x = (run ^ newlines) | low
-            let broken = ((x - ones) & ~x & tops) != std.simd.u32x8.splat(0)
-            let groups = std.simd.u32x8.to_array(std.simd.u32x8.select(broken, none, (run * spread) >> (32 - GROUP_BITS)))
-            for j in 0..8 {
-                flags[groups[j].to_u64() & 0x7FFF] = 1
-            }
+        let bad = std.simd.u8x32.select((std.simd.u8x32.load(text, i) == nl) | (std.simd.u8x32.load(text, i + 1) == nl) | (std.simd.u8x32.load(text, i + 2) == nl), std.simd.u8x32.splat(255), std.simd.u8x32.splat(0))
+        let skip = std.simd.u16x16.load(std.simd.u8x32.to_array(bad), 0)
+        let even = std.simd.u16x16.to_array(((std.simd.u16x16.load(text, i) * pair + (std.simd.u16x16.load(text, i + 2) & low) * third) >> 2) | (skip << 8))
+        let odd = std.simd.u16x16.to_array(((std.simd.u16x16.load(text, i + 1) * pair + (std.simd.u16x16.load(text, i + 3) & low) * third) >> 2) | (skip & ~low))
+        for j in 0..16 {
+            flags[even[j].to_u64()] = 255
+            flags[odd[j].to_u64()] = 255
         }
         i += 32
     }
     while i + 3 <= text.len() {
-        if text[i] != '\n' && text[i + 1] != '\n' && text[i + 2] != '\n' {
-            flags[group_of(text[i].to_u32() | (text[i + 1].to_u32() << 8) | (text[i + 2].to_u32() << 16)) & 0x7FFF] = 1
-        }
+        if text[i] != '\n' && text[i + 1] != '\n' && text[i + 2] != '\n' { flags[group_of(text[i], text[i + 1], text[i + 2])] = 255 }
         i += 1
     }
 }
@@ -105,72 +98,79 @@ fn lower_all(mut text: [u8]) {
     }
 }
 
-/// Word `w` of the flags as bits. Clears them.
+/// Adds the flags of one file as bit `k` of `eight`, which has a byte per group, and clears them.
 @inline(always)
-priv fn take_flags(mut flags: [u8; 32768], w: u64) -> u64 {
+priv fn take_flags(mut flags: [u8; 65536], mut eight: [u8], k: u32) {
     let zero = std.simd.u8x32.splat(0)
-    let lo = std.simd.u8x32.load(flags, w * 64)
-    let hi = std.simd.u8x32.load(flags, w * 64 + 32)
-    let bits = (lo != zero).bitmask().to_u64() | ((hi != zero).bitmask().to_u64() << 32)
-    if bits != 0 {
-        std.simd.u8x32.store(zero, mut flags, w * 64)
-        std.simd.u8x32.store(zero, mut flags, w * 64 + 32)
+    let bit = std.simd.u8x32.splat(1u8 << k.to_u8())
+    let g: u64 = 0
+    while g < GROUPS {
+        std.simd.u8x32.store(std.simd.u8x32.load(eight, g) | (std.simd.u8x32.load(flags, g) & bit), mut eight, g)
+        std.simd.u8x32.store(zero, mut flags, g)
+        g += 32
     }
-    bits
 }
 
-/// Swaps rows and columns: bit `i` of word `k` becomes bit `k` of word `i`.
-@overflow(wrap)
-priv fn transpose(mut a: [u64; 64]) {
-    let j: u64 = 32
-    let m: u64 = 0x0000_0000_FFFF_FFFF
-    while j != 0 {
-        let base: u64 = 0
-        while base < 64 {
-            for k in base..base + j {
-                let t = ((a[k & 63] >> j) ^ a[(k + j) & 63]) & m
-                a[(k + j) & 63] = a[(k + j) & 63] ^ t
-                a[k & 63] = a[k & 63] ^ (t << j)
-            }
-            base += 2 * j
-        }
-        j = j >> 1
-        m = m ^ (m << j)
-    }
-}
+/// Files whose groups are turned into `planes` together.
+const TOGETHER: u64 = 32
+const PLANES: u64 = 32
+/// A little more than the groups, so that the planes do not compete for the same cache lines.
+const PLANE: u64 = 16400
 
 /// One worker's scratch space.
 struct BlockBuilder {
-    flags: [u8; 32768]
-    /// The groups of up to 64 files: for each word of groups, one word per file.
-    rows: Vec<u64>
-    /// The current block's files with each group: `BLOCK_WORDS` words per group.
-    files: Vec<u64>
+    /// The groups of the current file.
+    flags: [u8; 65536]
+    /// The groups of up to 32 files: four times a byte per group, with a bit for each of 8 files.
+    eights: Vec<u8>
+    /// The groups of the block: for every 32 files a word per group, in the order of `plane_at`.
+    planes: Vec<u32>
     out: Vec<u8>
 }
 
 fn BlockBuilder.new() -> BlockBuilder {
-    BlockBuilder { flags: [0; 32768], rows: Vec.filled(GROUP_WORDS * 64, 0), files: Vec.filled(GROUPS * BLOCK_WORDS, 0), out: [] }
+    BlockBuilder { flags: [0; 65536], eights: Vec.filled(GROUPS * 4, 0), planes: Vec.filled(PLANES * PLANE, 0), out: Vec.filled(DATA_AT + GROUPS * BITMAP, 0) }
 }
 
 /// Adds the file `at` in the block. `text` is lower-cased.
 fn BlockBuilder.add(mut b: BlockBuilder, at: u64, text: [u8]) {
     mark_groups(text, mut b.flags)
-    for w in 0..GROUP_WORDS { b.rows[w * 64 + (at & 63)] = take_flags(mut b.flags, w) }
+    let from = (at % TOGETHER) / 8 * GROUPS
+    take_flags(mut b.flags, mut b.eights.slice_mut(from, from + GROUPS), (at & 7).to_u32())
 }
 
-/// Moves `rows` to `files`, where they are the files `word * 64` and up. Clears `rows`.
-fn BlockBuilder.flush(mut b: BlockBuilder, word: u64) {
-    let a: [u64; 64] = [0; 64]
-    for w in 0..GROUP_WORDS {
-        for k in 0..64 {
-            a[k] = b.rows[w * 64 + k]
-            b.rows[w * 64 + k] = 0
-        }
-        transpose(mut a)
-        for k in 0..64 { b.files[(w * 64 + k) * BLOCK_WORDS + word] = a[k] }
+/// Turns `eights` into the words of the files from `p * 32` on, and clears it.
+fn BlockBuilder.flush(mut b: BlockBuilder, p: u64) { join_files(mut b.eights.slice_mut(0, GROUPS * 4), mut b.planes.slice_mut(p * PLANE, p * PLANE + GROUPS)) }
+
+@overflow(wrap)
+priv fn join_files(mut eights: [u8], mut plane: [u32]) {
+    let zero = std.simd.u8x32.splat(0)
+    let half = std.simd.u32x8.splat(0x0000FFFF)
+    let bytes = std.simd.u32x8.splat(0x00FF00FF)
+    let g: u64 = 0
+    while g < GROUPS {
+        let a = std.simd.u32x8.load(eights, g)
+        let b = std.simd.u32x8.load(eights, GROUPS + g)
+        let c = std.simd.u32x8.load(eights, 2 * GROUPS + g)
+        let d = std.simd.u32x8.load(eights, 3 * GROUPS + g)
+        for k in 0..4 { std.simd.u8x32.store(zero, mut eights, k * GROUPS + g) }
+        // in each lane, swap the rows and columns of 4 x 4 bytes
+        let ac = (a & half) | (c << 16)
+        let ca = ((a >> 16) & half) | (c & ~half)
+        let bd = (b & half) | (d << 16)
+        let db = ((b >> 16) & half) | (d & ~half)
+        std.simd.u32x8.store_slice((ac & bytes) | ((bd & bytes) << 8), mut plane, g)
+        std.simd.u32x8.store_slice(((ac >> 8) & bytes) | (bd & ~bytes), mut plane, g + 8)
+        std.simd.u32x8.store_slice((ca & bytes) | ((db & bytes) << 8), mut plane, g + 16)
+        std.simd.u32x8.store_slice(((ca >> 8) & bytes) | (db & ~bytes), mut plane, g + 24)
+        g += 32
     }
 }
+
+/// Where `join_files` puts group `g`: byte `g % 4` of lane `g / 4 % 8` of 32 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn plane_at(g: u64) -> u64 { (g & ~31) + (g & 3) * 8 + ((g >> 2) & 7) }
 
 priv fn put_word(mut out: Vec<u8>, x: u64) {
     for k in 0..8u32 { out.push(((x >> (8 * k)) & 255).to_u8()) }
@@ -178,56 +178,86 @@ priv fn put_word(mut out: Vec<u8>, x: u64) {
 
 @inline(always)
 @overflow(wrap)
-priv fn word_at(data: [u8], at: u64) -> u64 {
+fn word_at(data: [u8], at: u64) -> u64 {
     let b: [u8] = data[at..at + 8]
     let x: u64 = 0
     for k in 0..8 { x = x | (b[k].to_u64() << (8 * k)) }
     x
 }
 
-/// The block in its stored form. `known` files were added. Clears the scratch space.
-fn BlockBuilder.finish(mut b: BlockBuilder, known: u64, unknown: [u64; 16]) -> Vec<u8> {
-    b.out.clear()
-    for w in 0..BLOCK_WORDS { put_word(mut b.out, unknown[w]) }
-    for i in STARTS_AT..DATA_AT { b.out.push(0) }
+/// The block in its stored form. `known` files were added, and `planes` times 32 flushed.
+fn BlockBuilder.finish(mut b: BlockBuilder, known: u64, unknown: [u64; 16], planes: u64) -> Vec<u8> {
+    let n = b.out.len()
+    let len = store_block(b.planes, planes, known, unknown, mut b.out.slice_mut(0, n))
+    let exact: Vec<u8> = Vec.with_capacity(len)
+    exact.push_bytes(b.out[0..len])
+    exact
+}
+
+/// Writes the block to `out` and returns its length.
+@overflow(wrap)
+priv fn store_block(files: [u32], planes: u64, known: u64, unknown: [u64; 16], mut out: [u8]) -> u64 {
+    for w in 0..BLOCK_WORDS { store_word(mut out, w * 8, unknown[w]) }
+    let to = DATA_AT
+    let have: [u64; 16] = [0; 16]
     for g in 0..GROUPS {
-        let from = b.out.len()
         if g % 64 == 0 {
-            for k in 0..4 { b.out[STARTS_AT + g / 16 + k] = (((from - DATA_AT) >> (8 * k)) & 255).to_u8() }
+            for k in 0..4 { out[STARTS_AT + g / 16 + k] = (((to - DATA_AT) >> (8 * k)) & 255).to_u8() }
         }
         let n: u64 = 0
-        for w in 0..BLOCK_WORDS { n += b.files[g * BLOCK_WORDS + w].popcount() }
-        if n == 0 { continue }
-        let kind = if n * 10 >= known * 9 { COMMON } else { BITMAP }
-        if kind == BITMAP && n < BITMAP {
-            let next: u64 = 0
-            for w in 0..BLOCK_WORDS {
-                let left = b.files[g * BLOCK_WORDS + w]
-                while left != 0 {
-                    let at = w * 64 + left.trailing_zeros()
-                    left = left & (left - 1)
-                    let gap = at - next
-                    while gap >= LONG_GAP {
-                        b.out.push(LONG_GAP.to_u8())
-                        gap -= LONG_GAP
-                    }
-                    b.out.push(gap.to_u8())
-                    next = at + 1
-                }
+        let at = plane_at(g)
+        for p in 0..planes {
+            let x = files[p * PLANE + at].to_u64()
+            n += x.popcount()
+            have[(p >> 1) & 15] = if (p & 1) == 0 { x } else { have[(p >> 1) & 15] | (x << 32) }
+        }
+        let kind: u64 = 0
+        if n * 10 >= known * 9 {
+            if n > 0 { kind = COMMON }
+        } else if n > 0 {
+            kind = if n < BITMAP { store_gaps(have, mut out, to) } else { BITMAP }
+            if kind == BITMAP {
+                for w in 0..BLOCK_WORDS { store_word(mut out, to + w * 8, have[w]) }
             }
-            kind = std.num.min(b.out.len() - from, BITMAP)
+            to += kind
         }
-        if kind == BITMAP {
-            b.out.truncate(from)
-            for w in 0..BLOCK_WORDS { put_word(mut b.out, b.files[g * BLOCK_WORDS + w]) }
-        }
-        b.out[KINDS_AT + g] = kind.to_u8()
-        for w in 0..BLOCK_WORDS { b.files[g * BLOCK_WORDS + w] = 0 }
+        out[KINDS_AT + g] = kind.to_u8()
     }
-    // no larger than it has to be
-    let exact: Vec<u8> = Vec.with_capacity(b.out.len())
-    exact.push_bytes(b.out)
-    exact
+    to
+}
+
+/// Writes the gap list of the files in `have` to `out[to..]` and returns its length, or `BITMAP` if
+/// it is not shorter than a bitmap.
+@inline(always)
+@overflow(wrap)
+priv fn store_gaps(have: [u64; 16], mut out: [u8], to: u64) -> u64 {
+    let len: u64 = 0
+    let next: u64 = 0
+    for w in 0..BLOCK_WORDS {
+        let left = have[w]
+        while left != 0 {
+            let at = w * 64 + left.trailing_zeros()
+            left = left & (left - 1)
+            let gap = at - next
+            next = at + 1
+            while gap >= LONG_GAP {
+                if len + 1 >= BITMAP { return BITMAP }
+                out[to + len] = LONG_GAP.to_u8()
+                len += 1
+                gap -= LONG_GAP
+            }
+            if len + 1 >= BITMAP { return BITMAP }
+            out[to + len] = gap.to_u8()
+            len += 1
+        }
+    }
+    len
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_word(mut out: [u8], at: u64, x: u64) {
+    for k in 0..8 { out[at + k] = ((x >> (8 * k)) & 255).to_u8() }
 }
 
 /// Keeps in `left` the files of `block` that have group `g`.
@@ -266,7 +296,7 @@ priv fn keep(block: [u8], g: u64, mut left: [u64; 16]) {
 pub fn ContentIndex.build(ix: Index) -> ContentIndex needs { std.sys.Fs, std.tasks.Tasks } {
     let count = (ix.count() + BLOCK_FILES - 1) / BLOCK_FILES
     let next = std.sync.Atomic.new(0u64)
-    let parts: Vec<Vec<(u64, Vec<u8>)>> = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), std.num.max(count, 1))) { w =>
+    let parts: Vec<Vec<(u64, Vec<u8>)>> = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), std.num.max(count, 1))) { _w =>
         let done: Vec<(u64, Vec<u8>)> = []
         let builder = BlockBuilder.new()
         let reader = Reader.new(ix)
@@ -303,26 +333,18 @@ priv fn build_block(ix: Index, first: u64, mut builder: BlockBuilder, mut reader
                 unknown[at >> 6] = unknown[at >> 6] | (1 << (at & 63))
             }
         }
-        if at % 64 == 63 || at + 1 == count { builder.flush(at >> 6) }
+        if at % TOGETHER == TOGETHER - 1 || at + 1 == count { builder.flush(at / TOGETHER) }
     }
-    builder.finish(known, unknown)
+    builder.finish(known, unknown, (count + TOGETHER - 1) / TOGETHER)
 }
 
 /// The files that may contain `pattern`, one bit each, or nothing if the index cannot tell.
 pub fn ContentIndex.candidates(c: ContentIndex, pattern: [u8]) -> Vec<u64> {
-    let flags: [u8; 32768] = [0; 32768]
-    let text: Vec<u8> = Vec.with_capacity(pattern.len())
-    for i in 0..pattern.len() { text.push(lower(pattern[i])) }
-    mark_groups(text, mut flags)
     let groups: Vec<u64> = []
-    for w in 0..GROUP_WORDS {
-        let left = take_flags(mut flags, w)
-        while left != 0 {
-            groups.push(w * 64 + left.trailing_zeros())
-            left = left & (left - 1)
-        }
-    }
+    for i in 2..pattern.len() { groups.push(group_of(lower(pattern[i - 2]), lower(pattern[i - 1]), lower(pattern[i]))) }
     if groups.len() == 0 { return [] }
+    groups.sort_unstable()
+    groups.dedup()
     let count = std.num.max(c.blocks.len(), c.places.len())
     let out: Vec<u64> = Vec.with_capacity(count * BLOCK_WORDS)
     for b in 0..count {
@@ -366,7 +388,7 @@ pub fn ContentIndex.close(move c: ContentIndex) {
 // The file: `MAGIC`, then as 64-bit numbers the length of the file, the number of files and the
 // length of the root's path; the path, filled up with zeros to a multiple of 8; each file's stamp;
 // where each block ends, counted from the first; the blocks.
-const MAGIC: str = "bfffci01"
+const MAGIC: str = "bfffci02"
 /// A file that changed this shortly before it was read could change again without showing it: file
 /// systems count time in steps of up to two seconds. Such files are saved without a stamp.
 const STAMP_STEP: u64 = 2_000_000_000
@@ -515,7 +537,7 @@ pub fn ContentIndex.build_and_save(path: str, resolved: str, ix: Index, mut save
     put_word(mut head, ix.count())
     put_word(mut head, root.len())
     head.push_bytes(root)
-    while head.len() < 32 + padded { head.push(0) }
+    for _ in root.len()..padded { head.push(0) }
     head.push_bytes(table)
     let wrote = try std.sys.AtomicFile.write_all(file, head)
     let ok = wrote.is_ok()

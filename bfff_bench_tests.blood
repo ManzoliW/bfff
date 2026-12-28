@@ -1,0 +1,72 @@
+namespace bfff
+
+// `blood bench` runs these: one for each hot loop, on made-up input that fits in the cache.
+
+priv fn bench_text(n: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(5)
+    let from: [u8] = "etaoinshrdlu_ETAOIN/.-(){};= \n"
+    let text: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { text.push(from[rng.below(from.len())]) }
+    text
+}
+
+/// Eight paths of 33 to 64 bytes.
+pub fn bench_scan_batch(mut b: std.perf.Bencher) -> u64 {
+    let hay = bench_text(BATCH * 64 + ARENA_PAD)
+    let at: Vec<u32> = []
+    let len: Vec<u32> = []
+    for l in 0..BATCH {
+        at.push((l * 64).to_u32())
+        len.push((36 + l * 4).to_u32())
+    }
+    let s = Scanner.new("contrller", 2, fff_scoring(false), ALL_LANES[0])
+    let sum: u64 = 0
+    while b.step() {
+        s.scan_batch(hay, at, len, 2)
+        sum = sum.wrapping_add(s.batch_bound(3).to_u64())
+    }
+    sum
+}
+
+/// 4,096 hits, of which 50 are kept.
+pub fn bench_top_k(mut b: std.perf.Bencher) -> u64 {
+    let rng = std.rand.seeded(5)
+    let mtimes: Vec<u64> = []
+    let hits: Vec<Hit> = []
+    for f in 0..4096 {
+        mtimes.push(rng.below(1000))
+        hits.push(Hit { file: f.to_u32(), total: rng.below(500).to_i64(), base: 0, filename_bonus: 0, distance_penalty: 0, current_file_penalty: 0, path_alignment_bonus: 0, match_type: .Frecency })
+    }
+    let ix = index_with_mtimes(mtimes)
+    let sum: u64 = 0
+    while b.step() {
+        let top = TopK.new(50)
+        for i in 0..hits.len() { top.push(ix, hits[i]) }
+        if top.admits(ix, 0, 499) { sum = sum.wrapping_add(1) }
+    }
+    sum
+}
+
+/// 64 files of 4 KB.
+pub fn bench_index_files(mut b: std.perf.Bencher) -> u64 {
+    let text = bench_text(4096)
+    let builder = BlockBuilder.new()
+    let n: u64 = 0
+    while b.step() {
+        for f in 0..64 {
+            builder.add(f, text)
+            if f % 32 == 31 { builder.flush(f / 32) }
+        }
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+/// 64 KB without the needle.
+pub fn bench_find(mut b: std.perf.Bencher) -> u64 {
+    let hay = bench_text(65536)
+    let f = Finder.new("registerSingleton", false)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(f.find(hay, 0, hay.len())) }
+    sum
+}
