@@ -19,7 +19,7 @@ def run(root, cache, *args):
     p = subprocess.run([bfff, "grep", root, *args, "--limit", "0"], capture_output=True, env=env)
     err = b"\n".join(l for l in p.stderr.split(b"\n") if not l.startswith((b"bfff: indexed the contents", b"bfff: could not save the index")))
     return p.returncode, p.stdout, err
-def files(root): return [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs]
+def files(root): return sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs)  # sorted: a seed is the same run everywhere
 def same_size(data):
     data = bytearray(data)
     for _ in range(3):
@@ -49,7 +49,7 @@ def edit(root):
     elif how == "link": os.remove(p); os.link(rng.choice([f for f in fs if f != p]), p) if len(fs) > 1 else None
     elif how == "chmod": os.chmod(p, 0)
     elif how == "touch": os.utime(p)
-    elif how == "folder": os.makedirs(os.path.join(root, "a/new"), exist_ok=True); open(os.path.join(root, "a/new/n.txt"), "wb").write(text())
+    elif how == "folder": os.makedirs(os.path.join(root, "a/new"), exist_ok=True); open(os.path.join(root, f"a/new/n{rng.random()}.txt"), "wb").write(text())
     return how
 def damage(cache):
     folder = os.path.join(cache, "bfff"); f = os.path.join(folder, os.listdir(folder)[0]); data = bytearray(open(f, "rb").read())
