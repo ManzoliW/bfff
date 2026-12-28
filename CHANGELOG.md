@@ -21,7 +21,7 @@ Fixed, all found by comparing with fff:
 More robust:
 
 - `find` and `grep` print control characters in names and lines as `\xNN`.
-- A huge sparse `.blp` file no longer exhausts memory, and a named pipe cannot block a search.
+- A huge sparse `.blp` file no longer exhausts memory.
 - Files and folders that cannot be read are counted and reported, also when a file only turns out to be unreadable during a grep.
 - `grep --limit 0` shows every matching line. It used to stop at 200 per file.
 - Extreme `--limit` values work.
