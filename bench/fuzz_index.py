@@ -3,7 +3,8 @@
 
 The trees have nested ignore files, repositories (plain, nested, linked worktrees, submodules,
 broken ones, Jujutsu workspaces), the user's own ignore file in every place git's configuration can name, hidden
-files, links and binary names; the current directory and the thread count vary.
+files, links and binary names; the current directory and the thread count vary. In every tree, a
+search that looks up sizes and times late must also find what a search of the complete index finds.
 
     bench/fuzz_index.py FFFREF BFFF [SEED [COUNT]]
 """
@@ -11,9 +12,9 @@ import os, random, shutil, subprocess, sys, tempfile
 fff, new = map(os.path.abspath, sys.argv[1:3])
 seed, count = (list(map(int, sys.argv[3:])) + [1, 60][len(sys.argv) - 3:])[:2]
 rng = random.Random(seed)
-NAMES = ["a", "b", "src", "lib", "A", "a.b", "a-b", "build", "node_modules", "target", ".hid", "x y", "é", "zz", "out", "dist", "vendor", "__pycache__"]
+NAMES = ["a", "b", "src", "lib", "A", "a.b", "a-b", "build", "node_modules", "target", ".hid", "x y", "é", "zz", "out", "dist", "vendor", "__pycache__", "debug", "release", "go", "pkg", "mod"]
 FILES = ["a", "b.ts", "c.rs", "d.log", "e.png", ".env", "F.md", "g.blp", "h", "i.tmp", "a.b", "é.txt", "Makefile", ".hidden.rs", "j.min.js", "k.lock"]
-RULES = ["*.log", "/build", "build/", "!keep.log", "*.tmp", "src/*.rs", "**/out", "/a/b", "!d.log", "a/**", "lib", "node_modules/", "# note", "", "*.min.js", "!/src/", ".env", "é*", "x\\ y", "/src/lib/", "!a/b.ts", "dist/*", "!dist/F.md", "**/a/b", "/**/lib/A", "**/.hid/.env", "a.b/*/", "!**/src/c.rs"]
+RULES = ["*.log", "/build", "build/", "!keep.log", "*.tmp", "src/*.rs", "**/out", "/a/b", "!d.log", "a/**", "lib", "node_modules/", "# note", "", "*.min.js", "!/src/", ".env", "é*", "x\\ y", "/src/lib/", "!a/b.ts", "dist/*", "!dist/F.md", "**/a/b", "/**/lib/A", "**/.hid/.env", "a.b/*/", "!**/src/c.rs", "!.git*", "!.git", "debug/", "target/release", "!target/debug/"]
 def fill(d, depth):
     for f in rng.sample(FILES, rng.randrange(0, 7)):
         with open(os.path.join(d, f), "wb") as h: h.write(rng.choice([b"", b"x\n", b"text\0bin", b"line\n" * 50]))
@@ -49,7 +50,10 @@ def repo(d):
 def index(tool, root, threads, cwd):
     p = subprocess.run([tool, "index", root], capture_output=True, cwd=cwd, env=dict({k: v for k, v in os.environ.items() if k != "XDG_CONFIG_HOME"}, HOME=home, **extra, BLOOD_THREADS=str(threads)))
     return p.stdout if p.returncode == 0 else b"exit %d: " % p.returncode + p.stderr[:300]
-bad = files = 0; kinds = {}
+def search(root, cwd, threads, limit, *more):
+    p = subprocess.run([new, "fuzzy", root, "--queries", base + "/queries", "--limit", str(limit), "--threads", str(threads), *more], capture_output=True, cwd=cwd, env=dict(os.environ, HOME=home, **extra, BLOOD_THREADS=str(threads)))
+    return p.stdout if p.returncode == 0 else b"exit %d: " % p.returncode + p.stderr[:300]
+bad = files = rows = 0; kinds = {}
 for k in range(count):
     base = tempfile.mkdtemp(prefix="tree"); outer = os.path.join(base, "outer"); os.mkdir(outer); fill(outer, 0)
     home = os.path.join(base, "home"); os.makedirs(home + "/.config/git")
@@ -77,8 +81,15 @@ for k in range(count):
             a, b = set(want.splitlines()), set(got.splitlines())
             if bad < 4: print("  only fff:", list(a - b)[:4], " only new:", list(b - a)[:4], "order" if a == b else "")
             break
+    with open(base + "/queries", "w") as h: h.write("\n".join(rng.sample(["ts", "rs", "ab", "src", "lib a", "png", "log", "bldrs", "a", "", "*.rs", "!src md", "build/ d", "zz env", "makefile"], 6)) + "\n")
+    for limit in (1, 3, 20, 0):
+        t = rng.choice([1, 2, 8]); a, b = (search(root, cwd, t, limit, *more) for more in ([], ["--listed"])); rows += a.count(b"\nR")
+        if a != b or not a:
+            bad += 1; kinds["DIFF search"] = kinds.get("DIFF search", 0) + 1; got = b
+            if bad < 4: print("DIFF search", kind, "limit", limit, "threads", t, root, list(set(a.splitlines()) ^ set(b.splitlines()))[:4])
+            break
     kinds[kind] = kinds.get(kind, 0) + 1; files += len(want.splitlines())
     if got == want or bad > 1: shutil.rmtree(base)
     else: print("  kept", base)
-print(f"seed {seed}: {count} trees, {files} files, {bad} differ, {kinds}")
+print(f"seed {seed}: {count} trees, {files} files, {rows} hits, {bad} differ, {kinds}")
 sys.exit(bad > 0)

@@ -304,6 +304,16 @@ test "the kept hits are the best ones, in any order of arrival" (seed: u64) {
             }
             if ahead < got.len() { assert got[ahead].file == hits[i].file && !refused.contains(hits[i].file) }
         }
+        // a listing also keeps every hit that ties with the last of them
+        let all = TopK.with_ties(keep)
+        for i in 0..20 { all.push(ix, hits[i]) }
+        let tied = TopK.into_items(move all)
+        let last = got[got.len() - 1].total
+        for i in 0..20 {
+            let times: u64 = 0
+            for j in 0..tied.len() { if tied[j].file == hits[i].file { times += 1 } }
+            assert times == if hits[i].total >= last { 1 } else { 0 }
+        }
     }
 }
 
@@ -789,4 +799,41 @@ test "the hot paths allocate nothing" {
     let b = BlockBuilder.new()
     for f in 0..64 { lean_add(mut b, f, hay) }
     assert lean_find(Finder.new("no such text", true), hay) >= hay.len()
+}
+
+test "a folder tree: rules that span two folders, repositories, and a listing against the index" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bfff-test")
+        let top = "/tmp/bfff-test-${pid}-${nonce}"
+        let files: Vec<(str, str)> = [
+            ("a.txt", "x"), ("empty.txt", ""), ("logo.png", "x"), (".hidden", "x"),
+            ("target/debug/out.txt", "x"), ("target/doc/a.txt", "x"), ("deep/er/target/debug/a.txt", "x"), ("go/pkg/mod/a.txt", "x"),
+            ("one/a.txt", "x"), ("one/two/a.txt", "x"), ("one/skip/a.txt", "x"), ("one/.ignore", "skip/\n/two/b.txt\n"), ("one/two/b.txt", "x"), ("two/b.txt", "x"),
+            ("repo/.git/HEAD", "x"), ("repo/.gitignore", "!.git*\n*.log\n"), ("repo/a.log", "x"), ("repo/a.txt", "x"), ("a.log", "x"),
+        ]
+        for (path, text) in files {
+            let full = "$top/$path"
+            std.sys.Fs.make_dir_all(std.path.parent(full) catch { NotFound { .. } => "/" })?
+            let bytes: [u8] = text
+            std.sys.Fs.write_atomic(full, std.slice.to_vec(bytes))?
+        }
+        let ix = Index.build(top)?
+        let paths: Vec<str> = []
+        for i in 0..ix.count() { paths.push(std.text.from_utf8_lossy(ix.path(i.to_u32()))) }
+        // files whose contents can be indexed come first
+        let want: Vec<str> = ["a.log", "a.txt", "one/a.txt", "one/two/a.txt", "repo/.gitignore", "repo/a.txt", "target/doc/a.txt", "two/b.txt", "empty.txt", "logo.png"]
+        assert paths == want
+        let listing = Index.list(top)?
+        assert listing.count() == want.len()
+        for text in ["txt", "a.txt", "log", "two", ""] {
+            let q = Query.parse(text, false)
+            for limit in 0..6 {
+                let o = SearchOptions { limit, threads: 4, lanes: .Avx2 }
+                let (full, late) = (search(ix, q, o), search_listing(listing, q, o))
+                assert full.total_matched == late.total_matched && full.hits.len() == late.hits.len()
+                for k in 0..full.hits.len() { assert std.bytes.eq(ix.path(full.hits[k].file), listing.path(late.hits[k].file)) }
+            }
+        }
+        std.sys.Fs.remove_tree(top)?
+    }
 }

@@ -5,14 +5,11 @@ namespace bfff
 // such as `/build` or `docs/*.pdf` to the current directory of the process.
 
 struct GlobalIgnore {
-    path: str
     /// The rules as written, for folders at or below the current directory.
     rules: Vec<u8>
     /// The same rules relative to the root of the file system, for any other folder.
     rooted: Vec<u8>
     cwd: str
-    /// Whether what some rule matches depends on where the walk starts.
-    slashed: bool
 }
 
 /// The first `excludesFile = path` of a git configuration file, in whatever section it stands.
@@ -66,9 +63,9 @@ priv fn excludes_file() -> str needs { std.sys.Fs, std.sys.Env } {
     if config.len() > 0 { std.path.join(config, "git/ignore") } else { "" }
 }
 
-/// Rewrites the rules that are relative to `cwd` to be relative to the root of the file system.
-/// The flag tells whether any rule has a slash that is not its last character.
-priv fn root_rules(rules: [u8], cwd: str) -> (Vec<u8>, bool) {
+/// Rewrites the rules that are relative to `cwd`, those with a slash that is not their last
+/// character, to be relative to the root of the file system.
+priv fn root_rules(rules: [u8], cwd: str) -> Vec<u8> {
     let prefix: Vec<u8> = []
     for i in 0..cwd.len() {
         let b = cwd.byte(i)
@@ -77,7 +74,6 @@ priv fn root_rules(rules: [u8], cwd: str) -> (Vec<u8>, bool) {
     }
     if cwd != "/" { prefix.push('/') }
     let out: Vec<u8> = []
-    let slashed = false
     let n = rules.len()
     let at: u64 = if n >= 3 && rules[0] == 0xEF && rules[1] == 0xBB && rules[2] == 0xBF { 3 } else { 0 }
     while at < n {
@@ -94,7 +90,6 @@ priv fn root_rules(rules: [u8], cwd: str) -> (Vec<u8>, bool) {
         // a slash at the end only says that the rule is for folders
         let last = if line[len - 1] == '/' { len - 1 } else { len }
         let anchored = from > bang || std.bytes.find_byte(line, from, last, '/') < last
-        slashed = slashed || anchored
         let anywhere = last - from >= 2 && line[from] == '*' && line[from + 1] == '*' && (last - from == 2 || line[from + 2] == '/')
         if anchored && !anywhere {
             if std.bytes.find_byte(prefix, 0, prefix.len(), '\n') < prefix.len() { continue }
@@ -106,7 +101,7 @@ priv fn root_rules(rules: [u8], cwd: str) -> (Vec<u8>, bool) {
         }
         out.push('\n')
     }
-    (out, slashed)
+    out
 }
 
 fn GlobalIgnore.load() -> GlobalIgnore needs { std.sys.Fs, std.sys.Env } {
@@ -115,9 +110,9 @@ fn GlobalIgnore.load() -> GlobalIgnore needs { std.sys.Fs, std.sys.Env } {
     // without a current directory, `ignore` leaves the file out
     let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
     if cwd.len() == 0 { rules.clear() }
-    let (rooted, slashed) = root_rules(rules, cwd)
+    let rooted = root_rules(rules, cwd)
     if rooted.len() == 0 { rules.clear() }
-    GlobalIgnore { path, rules, rooted, cwd, slashed }
+    GlobalIgnore { rules, rooted, cwd }
 }
 
 /// `folder` relative to `base`, when it is `base` or lies below it.
@@ -140,20 +135,15 @@ fn GlobalIgnore.add_to(g: GlobalIgnore, folder: str, mut ig: walk.Ignore) {
 }
 
 test "global ignore rules away from the current directory" {
-    let cases: Vec<(str, str, bool)> = [
-        ("*.log\n", "*.log\n", false),
-        ("build/\n!keep\n# a/b\n\n", "build/\n!keep\n", false),
-        ("/build\r\n!docs/*.pdf  \n", "/home/a\\[b\\]/build\n!/home/a\\[b\\]/docs/*.pdf\n", true),
-        ("**/x/y\n/**/z\n**\na/**", "**/x/y\n/**/z\n**\n/home/a\\[b\\]/a/**\n", true),
-        ("**foo/bar\n/\n!\n", "/home/a\\[b\\]/**foo/bar\n", true),
+    let cases: Vec<(str, str)> = [
+        ("*.log\n", "*.log\n"),
+        ("build/\n!keep\n# a/b\n\n", "build/\n!keep\n"),
+        ("/build\r\n!docs/*.pdf  \n", "/home/a\\[b\\]/build\n!/home/a\\[b\\]/docs/*.pdf\n"),
+        ("**/x/y\n/**/z\n**\na/**", "**/x/y\n/**/z\n**\n/home/a\\[b\\]/a/**\n"),
+        ("**foo/bar\n/\n!\n", "/home/a\\[b\\]/**foo/bar\n"),
     ]
-    for (rules, want, slashed) in cases {
-        let (got, s) = root_rules(rules, "/home/a[b]")
-        assert std.text.from_utf8_lossy(got) == want
-        assert s == slashed
-    }
-    let (at_root, _) = root_rules("/build\n", "/")
-    assert std.text.from_utf8_lossy(at_root) == "/build\n"
+    for (rules, want) in cases { assert std.text.from_utf8_lossy(root_rules(rules, "/home/a[b]")) == want }
+    assert std.text.from_utf8_lossy(root_rules("/build\n", "/")) == "/build\n"
 }
 
 test "excludesFile in git's configuration" {

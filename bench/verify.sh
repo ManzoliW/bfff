@@ -33,6 +33,11 @@ fuzzy() {
     "$BFFF" fuzzy "$dir" --queries "$w/q.txt" --threads $t > "$w/b.fz$t"
     check "$name: fuzzy search, page of 50, $t thread(s)" "$w/r.fz" "$w/b.fz$t" "$(count Q "$w/r.fz") queries, $(count R "$w/r.fz") rows"
   done
+  # as `bfff find` does it: without the files' sizes and times, which it looks up for the page only
+  for t in 1 4; do
+    "$BFFF" fuzzy "$dir" --queries "$w/q.txt" --threads $t --listed > "$w/b.fzl"
+    check "$name: fuzzy search, page of 50, $t thread(s), --listed" "$w/r.fz" "$w/b.fzl" "$(count Q "$w/r.fz") queries, $(count R "$w/r.fz") rows"
+  done
 }
 pages() {
   head -n $((FUZZY_N / 10)) "$w/q.txt" > "$w/qp.txt"
@@ -40,6 +45,8 @@ pages() {
     "$FFFREF" fuzzy "$dir" --queries "$w/qp.txt" --threads 4 --limit $lim > "$w/r.fl"
     "$BFFF" fuzzy "$dir" --queries "$w/qp.txt" --threads 4 --limit $lim > "$w/b.fl"
     check "$name: fuzzy search, page of $lim" "$w/r.fl" "$w/b.fl" "$(count Q "$w/r.fl") queries, $(count R "$w/r.fl") rows"
+    "$BFFF" fuzzy "$dir" --queries "$w/qp.txt" --threads 4 --limit $lim --listed > "$w/b.fl"
+    check "$name: fuzzy search, page of $lim, --listed" "$w/r.fl" "$w/b.fl" "$(count Q "$w/r.fl") queries, $(count R "$w/r.fl") rows"
   done
 }
 current() {

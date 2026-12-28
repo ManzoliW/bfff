@@ -31,6 +31,9 @@ tree; mkfifo t/.git;                              expect ".git is a named pipe" 
 tree; truncate -s 20G t/.git;                     expect ".git is a file of 20 GB" 0 "$both" grep t needle
 tree; echo 'gitdir: /dev' > t/.git;               expect ".git names /dev" 0 "$both" grep t needle
 
+tree; repo; echo '!.git*' > t/.gitignore; echo needle > t/.git/config
+expect "a rule asks for the repository's own folder" 0 "2 matching lines in 2 files (3 of 3" grep t needle
+
 # files
 tree; mkfifo t/pipe.txt t/pipe.blp;               expect "named pipes" 0 "$both" grep t needle
 tree; truncate -s 40G t/huge.blp t/huge.txt;      expect "files of 40 GB" 0 "2 matching lines in 2 files" grep t needle
@@ -41,6 +44,7 @@ if [ "$(id -u)" != 0 ]; then
   tree; chmod 000 t/a.txt;                        expect "unreadable file" 0 "1 files could not be read and were not searched" grep t needle
   tree; chmod 000 t/sub;                          expect "unreadable folder" 0 "1 files or folders could not be read" grep t needle
   tree; chmod 444 t/sub;                          expect "folder that cannot be entered" 0 "1 files or folders could not be read" grep t needle
+                                                  expect "a file in it, by name" 0 "sub/b.txt" find t b.txt
 fi
 
 # sizes

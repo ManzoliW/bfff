@@ -208,6 +208,9 @@ priv struct Bar {
 pub struct TopK {
     priv keep: u64
     priv items: Vec<Hit>
+    /// For an index without times: also keep, in `tied`, every hit that has the total of the worst one.
+    priv keep_ties: bool = false
+    priv tied: Vec<Hit> = []
     /// Only better hits are taken: the worst kept one once there is no room for more.
     priv bar: Bar
 }
@@ -221,10 +224,17 @@ pub fn TopK.new(keep: u64) -> TopK {
     TopK { keep, items: Vec.with_capacity(std.num.min(keep, 1024)), bar: if keep == 0 { Bar { total: std.i64.MAX, mtime: std.u64.MAX, file: 0 } } else { Bar { total: std.i64.MIN, mtime: 0, file: 0 } } }
 }
 
+pub fn TopK.with_ties(keep: u64) -> TopK {
+    let t = TopK.new(keep)
+    t.keep_ties = true
+    t
+}
+
 /// Whether a hit with this total could still be kept.
 @inline(always)
 pub fn TopK.admits(t: TopK, ix: Index, file: u32, total: i64) -> bool {
     if total != t.bar.total { return total > t.bar.total }
+    if t.keep_ties { return true }
     let m = ix.mtime[file.to_u64()]
     m > t.bar.mtime || m == t.bar.mtime && file < t.bar.file
 }
@@ -245,6 +255,14 @@ pub fn TopK.push(mut t: TopK, ix: Index, h: Hit) {
         t.items[k] = h
         if n + 1 < t.keep { return }
     } else {
+        if t.keep_ties {
+            let worst = t.items[0]
+            if !better(ix, h, worst) {
+                t.tied.push(h)
+                return
+            }
+            t.tied.push(worst)
+        }
         while true {
             let c = 2 * k + 1
             if c >= n { break }
@@ -256,10 +274,14 @@ pub fn TopK.push(mut t: TopK, ix: Index, h: Hit) {
         t.items[k] = h
     }
     let w = t.items[0]
+    if w.total != t.bar.total { t.tied.clear() }
     t.bar = Bar { total: w.total, mtime: ix.mtime[w.file.to_u64()], file: w.file }
 }
 
-pub fn TopK.into_items(move t: TopK) -> Vec<Hit> { t.items }
+pub fn TopK.into_items(move t: TopK) -> Vec<Hit> {
+    t.items.append_copy(t.tied)
+    t.items
+}
 
 /// The kept hits from position `offset` on, best first.
 fn TopK.page(mut t: TopK, ix: Index, offset: u64) -> Vec<Hit> {
@@ -878,13 +900,71 @@ priv fn Judge.score_fully(mut j: Judge, ix: Index, file: u32, mut top: TopK) {
     top.push(ix, j.scorer.score(ix, acc))
 }
 
-priv fn empty_result(msg: str) -> SearchResult {
-    SearchResult { hits: [], total_matched: 0, unsupported: msg.clone() }
+priv fn no_hits(unsupported: str) -> (TopK, u64, str) { (TopK.new(0), 0, unsupported.clone()) }
+
+/// The files that match `q`, best first, from position `o.offset` on.
+pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std.tasks.Tasks } requires ix.size.len() == ix.count() {
+    let (top, total_matched, unsupported) = best_hits(ix, q, o, false)
+    SearchResult { hits: top.page(ix, o.offset), total_matched, unsupported }
 }
 
-pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std.tasks.Tasks } {
+/// What decides the place of a hit, by its position in the unsorted list.
+@derive(Copy)
+priv struct Timed {
+    at: u32
+    total: i64
+    mtime: u64
+    first: bool
+}
+
+/// Lookups that are worth another worker.
+priv const LOOKUPS_PER_WORKER: u64 = 200
+
+/// What `search` answers for `Index.build`, for an `Index.list` of the same folder. It asks the system
+/// for the times of the files that can be on the page: those with a total as high as the last one's.
+pub fn search_listing(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let (top, total_matched, unsupported) = best_hits(ix, q, o, true)
+    let hits = TopK.into_items(move top)
+    let workers = std.num.clamp(hits.len() / LOOKUPS_PER_WORKER, 1, std.num.min(o.threads, std.tasks.Tasks.width()))
+    let next = std.sync.Atomic.new(0u64)
+    let found: Vec<Vec<Timed>> = std.tasks.run_workers(workers) { _w =>
+        let part: Vec<Timed> = []
+        while true {
+            let from = next.fetch_add(LOOKUPS_PER_WORKER / 4, std.sync.Ordering.Relaxed)
+            if from >= hits.len() { break }
+            for k in from..std.num.min(from + LOOKUPS_PER_WORKER / 4, hits.len()) {
+                if ix.look_up(hits[k].file) is .Some(seen) { part.push(Timed { at: k.to_u32(), total: hits[k].total, mtime: seen.0, first: seen.1 }) }
+            }
+        }
+        part
+    }
+    let all: Vec<Timed> = Vec.with_capacity(hits.len())
+    for k in 0..found.len() { all.append_copy(found[k]) }
+    all.sort_unstable_by { a, b =>
+        if a.total != b.total {
+            b.total.cmp(a.total)
+        } else if a.mtime != b.mtime {
+            b.mtime.cmp(a.mtime)
+        } else if a.first != b.first {
+            if a.first { Ordering.Less } else { Ordering.Greater }
+        } else {
+            ix.cmp_paths(hits[a.at.to_u64()].file, hits[b.at.to_u64()].file)
+        }
+    }
+    let end = if o.limit == 0 { all.len() } else { std.num.min(std.u64.saturating_add(o.offset, o.limit), all.len()) }
+    let page: Vec<Hit> = []
+    for k in std.num.min(o.offset, end)..end { page.push(hits[all[k].at.to_u64()]) }
+    SearchResult { hits: page, total_matched, unsupported }
+}
+
+/// Whether the query has text to rank files by. All files that pass any other query tie.
+pub fn Query.ranks(q: Query) -> bool { (q.is_parts && q.parts.len() > 0) || (!q.is_parts && q.parts.len() == 1 && q.parts[0].len() >= 2) }
+
+/// The best hits, how many files match, and what in the query is not supported. For a listing, also
+/// every hit that ties with the last one.
+priv fn best_hits(ix: Index, q: Query, o: SearchOptions, listing: bool) -> (TopK, u64, str) needs { std.tasks.Tasks } {
     let bad = first_unsupported(q.constraints)
-    if bad.len() > 0 { return empty_result(bad) }
+    if bad.len() > 0 { return no_hits(bad) }
     let n = ix.count()
     let all = q.constraints.len() == 0
     let work: Vec<u32> = []
@@ -894,15 +974,14 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
                 work.push(i.to_u32())
             }
         }
-        if work.len() == 0 { return empty_result("") }
+        if work.len() == 0 { return no_hits("") }
     }
     let wn = if all { n } else { work.len() }
     let keep = if o.limit == 0 { wn } else { std.num.min(std.u64.saturating_add(o.offset, o.limit), wn) }
 
-    let fuzzy = (q.is_parts && q.parts.len() > 0) || (!q.is_parts && q.parts.len() == 1 && q.parts[0].len() >= 2)
-    if !fuzzy {
+    if !q.ranks() {
         // no fuzzy text: every candidate scores zero and ties resolve by mtime, then index order
-        let top = TopK.new(keep)
+        let top = if listing { TopK.with_ties(keep) } else { TopK.new(keep) }
         // once the page is full, most files are older than the last one on it
         let oldest: u64 = 0
         let h = zero_hit()
@@ -913,7 +992,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             top.push(ix, h)
             oldest = top.bar.mtime
         }
-        return SearchResult { hits: top.page(ix, o.offset), total_matched: wn, unsupported: "" }
+        return (top, wn, "")
     }
 
     let has_upper = false
@@ -921,7 +1000,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     for i in 0..q.parts.len() {
         let p: [u8] = q.parts[i]
         for j in 0..p.len() {
-            if p[j] >= 128 { return empty_result("non-ASCII fuzzy text is not ported") }
+            if p[j] >= 128 { return no_hits("non-ASCII fuzzy text is not ported") }
             if p[j] >= 'A' && p[j] <= 'Z' { has_upper = true }
             if p[j] == '/' { has_sep = true }
         }
@@ -933,7 +1012,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     for i in 0..q.parts.len() {
         if q.parts[i].len() >= 2 { valid.push(i) }
     }
-    if valid.len() == 0 { return empty_result("") }
+    if valid.len() == 0 { return no_hits("") }
     let reverse_pair = valid.len() == 2 && q.parts[valid[1]].len() > q.parts[valid[0]].len()
     let first: u64 = if reverse_pair { 1 } else { 0 }
     let first_typos = if reverse_pair { std.num.min(max_typos, q.parts[valid[1]].len()) } else { max_typos }
@@ -948,7 +1027,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     }
     // a part that is too long for every path matches none, whatever its matcher would cost
     for k in 0..order.len() {
-        if q.parts[order[k]].len() > ix.longest + typos[k] { return empty_result("") }
+        if q.parts[order[k]].len() > ix.longest + typos[k] { return no_hits("") }
     }
     let none: [Cand; 0] = []
     let found = scan_part(ix, q.parts[order[0]], typos[0], scoring, o.lanes, Pool { files: work, prev: none, prev_parts: [], done: 0, parts: 0 }, wn, o.threads)
@@ -957,10 +1036,10 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         let next = scan_part(ix, q.parts[order[k]], typos[k], scoring, o.lanes, Pool { files: [], prev: found.cands, prev_parts: found.parts, done: if order.len() > MANY_PARTS { 0 } else { k }, parts: order.len().to_u32() }, found.cands.len(), o.threads)
         found = next
     }
-    if found.cands.len() == 0 { return empty_result("") }
+    if found.cands.len() == 0 { return no_hits("") }
 
     let check_filename = !has_sep && found.cands.len() <= 15000
-    let top = TopK.new(keep)
+    let top = if listing { TopK.with_ties(keep) } else { TopK.new(keep) }
     let judge = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
     let cands: [Cand] = found.cands
     let bounds: [u16] = found.parts
@@ -990,7 +1069,7 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         let bar = top.bar
         let tops: Vec<Vec<Hit>> = std.tasks.run_workers(workers) { _w =>
             let j = Judge.new(q, order, typos, reverse_pair, has_sep, check_filename, o.current_file, max_typos, scoring, o.lanes)
-            let local = TopK.new(keep)
+            let local = if listing { TopK.with_ties(keep) } else { TopK.new(keep) }
             local.bar = bar
             while true {
                 let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -1006,5 +1085,5 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     } else {
         judge.rank_span(ix, cands, bounds, 0, count, seed_end, seed_guess, mut top)
     }
-    SearchResult { hits: top.page(ix, o.offset), total_matched: count, unsupported: "" }
+    (top, count, "")
 }
