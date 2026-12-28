@@ -28,7 +28,8 @@ jobs:
       - run: blood test
       # an optimizer bug (Clang 18) once broke only this build
       - run: blood test --release
-      - run: blood build -o bfff-bin
+      # this file goes into releases; packed relocations would need glibc 2.36
+      - run: BLOOD_NO_RELR=1 blood build -o bfff-bin
       - name: Smoke test
         run: |
           [ "$(./bfff-bin --version)" = "bfff $(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)" ]
