@@ -4,19 +4,26 @@ namespace bfff
 // byte-for-byte agreement with the Rust implementation on real repositories is checked
 // separately by bench/verify.sh.
 
-priv fn match_text(needle: str, hay: str, typos: u64, scalar: bool) -> Option<Match> {
+const ALL_LANES: [Lanes; 3] = [.Avx512, .Avx512NoVbmi, .Avx2]
+
+priv fn match_bytes(needle: [u8], hay: [u8], typos: u64, scalar: bool, lanes: Lanes) -> Option<Match> {
     let arena: Vec<u8> = []
     arena.push_bytes(hay)
-    for i in 0..ARENA_PAD { arena.push(0) }
-    let m = Matcher.new(needle, typos, fff_scoring(has_uppercase(needle)))
+    // whatever follows a path in the arena must not influence its match
+    for i in 0..ARENA_PAD { arena.push(needle[i % needle.len()]) }
+    let m = Matcher.new(needle, typos, fff_scoring(has_uppercase(needle)), lanes)
     m.set_force_scalar(scalar)
     let x = SwScratch.new()
     m.match_one(mut x, arena, 0, hay.len(), 0)
 }
 
-priv fn same_match(needle: str, hay: str, typos: u64) -> bool {
-    let a = match_text(needle, hay, typos, false)
-    let b = match_text(needle, hay, typos, true)
+priv fn match_text(needle: str, hay: str, typos: u64, scalar: bool) -> Option<Match> {
+    match_bytes(needle, hay, typos, scalar, .Avx512)
+}
+
+priv fn same_match(needle: [u8], hay: [u8], typos: u64, lanes: Lanes) -> bool {
+    let a = match_bytes(needle, hay, typos, false, lanes)
+    let b = match_bytes(needle, hay, typos, true, lanes)
     match a {
         .Some(x) => match b {
             .Some(y) => x.score == y.score && x.end_col == y.end_col && x.exact == y.exact,
@@ -70,16 +77,322 @@ test "SIMD kernels agree with the scalar lane model" {
     ]
     for h in 0..hays.len() {
         for n in 0..needles.len() {
-            assert same_match(needles[n], hays[h], 2)
-            assert same_match(needles[n], hays[h], 5)
+            for l in 0..ALL_LANES.len() {
+                assert same_match(needles[n], hays[h], 2, ALL_LANES[l])
+                assert same_match(needles[n], hays[h], 5, ALL_LANES[l])
+            }
         }
     }
+}
+
+test "SIMD kernels agree with the scalar lane model on generated paths" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bytes: [u8] = "abcdefgABCDEFG012/_-. zZ"
+    for round in 0..60 {
+        let alphabet = 3 + rng.below(bytes.len() - 3)
+        let hay: Vec<u8> = []
+        for i in 0..rng.below(150) { hay.push(bytes[rng.below(alphabet)]) }
+        // needles are mostly subsequences of the path, so that most rounds reach the kernels
+        let needle: Vec<u8> = []
+        let want = 1 + rng.below(40)
+        for i in 0..hay.len() {
+            if needle.len() < want && rng.below(3) == 0 { needle.push(hay[i]) }
+        }
+        while needle.len() < 2 { needle.push(bytes[rng.below(alphabet)]) }
+        let typos = 2 + rng.below(5)
+        for l in 0..ALL_LANES.len() { assert same_match(needle, hay, typos, ALL_LANES[l]) }
+    }
+}
+
+/// The scanner's decision is the prefilter's, its bounds are never below the score, and a
+/// result `probe` calls known is the matcher's.
+priv fn scan_agrees(needle: [u8], hay: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> bool {
+    let buf = std.slice.to_vec(hay)
+    for i in 0..ARENA_PAD { buf.push(needle[i % needle.len()]) }
+    let s = Scanner.new(needle, typos, scoring, lanes)
+    let bound = s.scan(buf, 0, hay.len())
+    let m = Matcher.new(needle, typos, scoring, lanes)
+    let x = SwScratch.new()
+    if m.match_one(mut x, buf, 0, hay.len(), 0) is .Some(hit) {
+        if bound == NO_MATCH || bound < hit.score.to_u32() { return false }
+        if s.is_prefix() {
+            let p = s.prefix_match(buf, 0, hay.len(), 0)
+            if !(p.score == hit.score.to_u32() && p.end_col == hit.end_col && p.exact == hit.exact) { return false }
+        }
+        let name: u64 = match std.bytes.rfind_byte(hay, '/') {
+            .Some(p) => p + 1,
+            .None => 0,
+        }
+        let from = name + needle.len() - 1
+        if name > 0 && hit.end_col.to_u64() >= from && s.score_in_name(from, hay.len()) < hit.score.to_u32() { return false }
+        if s.can_probe(hay.len()) {
+            for levels in 0..PROBE_LEVELS + 1 {
+                // around the end column, which can lie past the path when the last bytes are typos
+                let end = hit.end_col.to_u64()
+                for from in std.u64.saturating_sub(end, 1)..end + 2 {
+                    let q = s.probe(buf, 0, hay.len(), levels, from)
+                    if end >= from && (q.score_from == NO_MATCH || q.score_from < hit.score.to_u32()) { return false }
+                    if end >= from && end >= hay.len() && s.score_past(end - hay.len()) < hit.score.to_u32() { return false }
+                }
+                let p = s.probe(buf, 0, hay.len(), levels, 0)
+                if p.score < hit.score.to_u32() { return false }
+                if p.known && !(p.score == hit.score.to_u32() && p.end_col == hit.end_col && p.exact == hit.exact) { return false }
+            }
+        }
+        true
+    } else {
+        bound == NO_MATCH
+    }
+}
+
+test "top-k pruning: the scan accepts what the prefilter accepts and bounds the score" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bytes: [u8] = "abcdefgABCDEFG012/_-. zZ"
+    let words: [str; 16] = ["src", "Editor", "vs", "workbench", "a", "chat", "Service", "x86", "net", "I", "main", "B2", "test", "é", "index", "Impl"]
+    let seps: [str; 7] = ["/", "", "", "_", "-", ".", "//"]
+    for round in 0..200 {
+        let hay: Vec<u8> = []
+        let needle: Vec<u8> = []
+        let alphabet = 2 + rng.below(bytes.len() - 2)
+        let keep = 1 + rng.below(6)
+        let want = 2 + rng.below(if rng.below(8) == 0 { 60 } else { 18 })
+        if rng.below(2) == 0 {
+            // words with separators and camel case; the needle keeps runs of adjacent bytes
+            for i in 0..1 + rng.below(24) {
+                hay.push_bytes(words[rng.below(words.len())])
+                hay.push_bytes(seps[rng.below(seps.len())])
+            }
+            let i = rng.below(hay.len())
+            while i < hay.len() && needle.len() < want {
+                if hay[i] < 128 { needle.push(hay[i]) }
+                i += if rng.below(keep) == 0 { 1 + rng.below(9) } else { 1 }
+            }
+        } else {
+            for i in 0..rng.below(if rng.below(6) == 0 { 300 } else { 90 }) { hay.push(bytes[rng.below(alphabet)]) }
+            for i in 0..hay.len() {
+                if needle.len() < want && rng.below(keep) == 0 { needle.push(hay[i]) }
+            }
+        }
+        while needle.len() < 2 { needle.push(bytes[rng.below(alphabet)]) }
+        if rng.below(8) == 0 {
+            // a path that starts with the needle
+            let rest = std.slice.to_vec(hay)
+            hay.clear()
+            hay.push_bytes(needle)
+            hay.push_bytes(rest)
+        }
+        // typos: replace, drop or swap a few bytes
+        for i in 0..rng.below(5) {
+            let at = rng.below(needle.len())
+            let what = rng.below(3)
+            if what == 0 { needle[at] = bytes[rng.below(bytes.len())] } else if what == 1 && needle.len() > 2 { let _gone = needle.remove(at)? } else if at > 0 {
+                let c = needle[at]
+                needle[at] = needle[at - 1]
+                needle[at - 1] = c
+            }
+        }
+        if rng.below(4) == 0 {
+            // typos at the end, often repeating a byte the path ends with
+            for i in 0..1 + rng.below(3) { needle.push(if rng.below(2) == 0 { needle[needle.len() - 1] } else { bytes[rng.below(bytes.len())] }) }
+        }
+        if rng.below(2) == 0 {
+            for i in 0..needle.len() { needle[i] = if needle[i] >= 'A' && needle[i] <= 'Z' { needle[i] + 32 } else { needle[i] } }
+        }
+        let typos = 2 + rng.below(5) * rng.below(2)
+        // another part of the query can switch the case bonuses on for a lower-case needle
+        let scoring = fff_scoring(has_uppercase(needle) || rng.below(3) == 0)
+        for l in 0..ALL_LANES.len() { assert scan_agrees(needle, hay, typos, scoring, ALL_LANES[l]) }
+    }
+}
+
+test "the batch scan answers like the one-path scan" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let bytes: [u8] = "abcdefgABCDEFG012/_-. zZé"
+    for round in 0..200 {
+        let alphabet = 2 + rng.below(bytes.len() - 2)
+        let chunks = 1 + rng.below(8)
+        if chunks > 4 { chunks = MAX_CHUNKS }
+        let hay: Vec<u8> = []
+        let at: Vec<u32> = []
+        let len: Vec<u32> = []
+        for l in 0..BATCH {
+            let n = 1 + rng.below(32 * chunks)
+            at.push(hay.len().to_u32())
+            len.push(n.to_u32())
+            for i in 0..n { hay.push(bytes[rng.below(alphabet)]) }
+        }
+        // a needle most of the paths come close to: a subsequence of one of them
+        let needle: Vec<u8> = []
+        let from = at[rng.below(BATCH)].to_u64()
+        let want = 2 + rng.below(if rng.below(6) == 0 { 62 } else { 14 })
+        let keep = 1 + rng.below(5)
+        for i in from..hay.len() {
+            if needle.len() < want && hay[i] < 128 && rng.below(keep) == 0 { needle.push(hay[i]) }
+        }
+        while needle.len() < 2 { needle.push(bytes[rng.below(alphabet)]) }
+        if rng.below(2) == 0 {
+            for i in 0..needle.len() { needle[i] = if needle[i] >= 'A' && needle[i] <= 'Z' { needle[i] + 32 } else { needle[i] } }
+        }
+        for i in 0..ARENA_PAD { hay.push(needle[i % needle.len()]) }
+        let scoring = fff_scoring(has_uppercase(needle) || rng.below(3) == 0)
+        for l in 0..ALL_LANES.len() {
+            let s = Scanner.new(needle, 2 + rng.below(3), scoring, ALL_LANES[l])
+            assert s.can_batch()
+            s.scan_batch(hay, at, len, chunks)
+            for p in 0..BATCH {
+                assert s.batch_bound(p) == s.scan(hay, at[p].to_u64(), len[p].to_u64())
+                if s.batch_bound(p) != NO_MATCH { assert s.batch_cuts(p) == s.cuts() && s.batch_is_prefix(p) == s.is_prefix() }
+            }
+        }
+    }
+}
+
+test "top-k pruning: cases random paths rarely reach" {
+    for l in 0..ALL_LANES.len() {
+        for upper in 0..2 {
+            let scoring = fff_scoring(upper == 1)
+            // whether this path passes depends on the prefilter's chunk width
+            assert scan_agrees("adegcgfd", "c--zb---------------d-----x--eafff-de---yc-c-f--gafeac--b", 2, scoring, ALL_LANES[l])
+            // same length, different case: the whole path matches, but not exactly
+            assert scan_agrees("readme.md", "README.md", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("readme.md", "readme.md", 2, scoring, ALL_LANES[l])
+            // the same occurrence twice: the first one gives the end column
+            assert scan_agrees("chat", "src/chat/chat.ts", 2, scoring, ALL_LANES[l])
+            // the best end column lies in the padding after the path
+            assert scan_agrees("abccz", "abc", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("abccz", "xx/abc", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("a", "a", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("ab", "", 2, scoring, ALL_LANES[l])
+            assert scan_agrees("abc", "", 2, scoring, ALL_LANES[l])
+        }
+    }
+}
+
+priv fn index_with_mtimes(mtimes: [u64]) -> Index {
+    let n = mtimes.len()
+    Index { root: "", git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), longest: 65535, skipped: 0 }
+}
+
+test "the kept hits are the best ones, in any order of arrival" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let ix = index_with_mtimes([3, 1, 2, 2, 1, 3, 0, 9, 9, 4, 4, 4, 1, 0, 5, 5, 2, 7, 7, 1])
+    for round in 0..50 {
+        let hits: Vec<Hit> = []
+        for f in 0..20 {
+            hits.push(Hit { file: f.to_u32(), total: rng.below(4).to_i64(), base: 0, filename_bonus: 0, distance_penalty: 0, current_file_penalty: 0, path_alignment_bonus: 0, match_type: .Frecency })
+        }
+        for i in 0..20 {
+            let j = i + rng.below(20 - i)
+            let t = hits[i]
+            hits[i] = hits[j]
+            hits[j] = t
+        }
+        let keep = 1 + rng.below(22)
+        let top = TopK.new(keep)
+        let refused: Vec<u32> = []
+        for i in 0..20 {
+            if !top.admits(ix, hits[i].file, hits[i].total) { refused.push(hits[i].file) }
+            top.push(ix, hits[i])
+        }
+        let got = top.page(ix, 0)
+        assert got.len() == std.num.min(keep, 20)
+        // every hit left out is worse than the last one kept, and the kept ones are in order
+        for i in 0..20 {
+            let ahead: u64 = 0
+            for j in 0..20 {
+                if better(ix, hits[j], hits[i]) { ahead += 1 }
+            }
+            if ahead < got.len() { assert got[ahead].file == hits[i].file && !refused.contains(hits[i].file) }
+        }
+    }
+}
+
+test "the 2-typo prefilter follows the chunk width of frizbee's backend" {
+    // found by comparing 32- and 64-byte transcriptions of frizbee's prefilter on random input
+    let hay = "c--zb---------------d-----x--eafff-de---yc-c-f--gafeac--b"
+    assert match_bytes("adegcgfd", hay, 2, false, .Avx512).is_some()
+    assert match_bytes("adegcgfd", hay, 2, false, .Avx512NoVbmi).is_none()
+    assert match_bytes("adegcgfd", hay, 2, false, .Avx2).is_none()
 }
 
 test "long needles fall back from the one-plane fast path when scores pass 255" {
     let path = "src/vs/workbench/contrib/notebook/browser/services/notebookEditorServiceImpl.ts"
     assert match_text(path, path, 6, false) is .Some(m) && m.exact && m.score > 255
-    assert same_match(path, path, 6)
+    for l in 0..ALL_LANES.len() { assert same_match(path, path, 6, ALL_LANES[l]) }
+}
+
+/// An index of paths that only exist in memory.
+priv fn index_of(paths: Vec<Vec<u8>>, mtimes: [u64]) -> Index {
+    let ix = index_with_mtimes(mtimes)
+    for i in 0..paths.len() {
+        ix.start[i] = ix.arena.len().to_u32()
+        ix.len[i] = paths[i].len().to_u16()
+        let name: u64 = match std.bytes.rfind_byte(paths[i], '/') {
+            .Some(p) => p + 1,
+            .None => 0,
+        }
+        ix.fname[i] = name.to_u16()
+        ix.arena.push_bytes(paths[i])
+    }
+    for i in 0..ARENA_PAD { ix.arena.push(0) }
+    ix
+}
+
+test "every page of a search is that slice of the whole ranking" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let words: [str; 18] = ["src", "Editor", "vs", "workbench", "a", "chat", "Service", "x86", "net", "I", "main", "B2", "test", "é", "index", "Impl", "main.rs", "contrib"]
+    let seps: [str; 8] = ["/", "/", "/", "", "_", "-", ".", ""]
+    for round in 0..12 {
+        let paths: Vec<Vec<u8>> = []
+        let mtimes: Vec<u64> = []
+        let count = 1 + rng.below(if rng.below(4) == 0 { 2600 } else { 300 })
+        for f in 0..count {
+            let p: Vec<u8> = []
+            for i in 0..1 + rng.below(if rng.below(20) == 0 { 60 } else { 12 }) {
+                if i > 0 { p.push_bytes(seps[rng.below(seps.len())]) }
+                p.push_bytes(words[rng.below(words.len())])
+            }
+            paths.push(p)
+            mtimes.push(rng.below(3))
+        }
+        let ix = index_of(paths, mtimes)
+        for ask in 0..12 {
+            // one to three parts cut out of real paths, some of them long, with typos
+            let text: Vec<u8> = []
+            for part in 0..1 + rng.below(3) {
+                if part > 0 { text.push(' ') }
+                let from: [u8] = paths[rng.below(count)]
+                let a = rng.below(from.len())
+                let n = 2 + rng.below(if rng.below(4) == 0 { 90 } else { 16 })
+                for i in a..std.num.min(a + n, from.len()) {
+                    if from[i] < 128 && rng.below(9) != 0 { text.push(from[i]) }
+                }
+                if rng.below(3) == 0 { text.push('q') }
+            }
+            if rng.below(2) == 0 {
+                for i in 0..text.len() { if text[i] >= 'A' && text[i] <= 'Z' { text[i] += 32 } }
+            }
+            let q = Query.parse(std.text.from_utf8_slice(text)?, false)
+            let current = if rng.below(3) == 0 { std.text.from_utf8_slice(paths[rng.below(count)])?.clone() } else { "" }
+            let lanes = ALL_LANES[rng.below(ALL_LANES.len())]
+            provide { std.tasks.PoolTasks } {
+                let whole = search(ix, q, SearchOptions { limit: 0, current_file: current.clone(), lanes })
+                for page in 0..4 {
+                    let limit = 1 + rng.below(if rng.below(2) == 0 { 4 } else { 60 })
+                    let offset = rng.below(2) * rng.below(30)
+                    let got = search(ix, q, SearchOptions { limit, offset, current_file: current.clone(), threads: 1 + rng.below(3), lanes })
+                    assert got.total_matched == whole.total_matched && got.unsupported == whole.unsupported
+                    let end = std.num.min(offset + limit, whole.hits.len())
+                    assert got.hits.len() == std.u64.saturating_sub(end, offset)
+                    for i in 0..got.hits.len() {
+                        let a = got.hits[i]
+                        let b = whole.hits[offset + i]
+                        assert a.file == b.file && a.total == b.total && a.base == b.base && a.filename_bonus == b.filename_bonus && a.match_type == b.match_type
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "query parser: fff-query-parser's own cases" {
@@ -125,15 +438,62 @@ test "query parser: location suffixes are cut from the fuzzy text" {
     assert Query.parse("file:12", true).parts[0] == "file:12"
 }
 
+/// `path` in an arena where what follows it would match too, if it were looked at.
+priv fn passes(cs: Vec<Constraint>, path: str, fname: u64) -> bool {
+    let arena: Vec<u8> = []
+    arena.push_str("src/")
+    arena.push_bytes(path)
+    for i in 0..ARENA_PAD { arena.push("/test/src/".byte(i % 10)) }
+    constraints_match(cs, arena, 4, path.len(), fname)
+}
+
 test "constraints: extensions, path segments, negation" {
     let cs = Query.parse("*.rs src/ !test", false).constraints
-    assert constraints_match(cs, "crates/src/lib.rs", 11)
-    assert constraints_match(cs, "src/main.RS", 4)
-    assert !constraints_match(cs, "src/main.rsx", 4)
-    assert !constraints_match(cs, "lib/main.rs", 4)
-    assert !constraints_match(cs, "src/tests/a.rs", 10)
+    assert passes(cs, "crates/src/lib.rs", 11)
+    assert passes(cs, "src/main.RS", 4)
+    assert !passes(cs, "src/main.rsx", 4)
+    assert !passes(cs, "lib/main.rs", 4)
+    assert !passes(cs, "src/tests/a.rs", 10)
     let either = Query.parse("*.rs *.toml x", false).constraints
-    assert constraints_match(either, "Cargo.toml", 0) && constraints_match(either, "a.rs", 0) && !constraints_match(either, "a.md", 0)
+    assert passes(either, "Cargo.toml", 0) && passes(either, "a.rs", 0) && !passes(either, "a.md", 0)
+}
+
+test "constraints: the vector filters agree with a plain search, on generated paths" {
+    let alphabet = "aAbB/\\.-é"
+    let rng = std.rand.seeded(7)
+    for round in 0..6000 {
+        let arena: Vec<u8> = []
+        let start = rng.below(9)
+        let len = rng.below(90)
+        for i in 0..start + len + ARENA_PAD + 8 {
+            arena.push(alphabet.byte(rng.below(alphabet.len())))
+        }
+        let n = 1 + rng.below(5)
+        let from = rng.below((start + len + ARENA_PAD))
+        let needle: Vec<u8> = []
+        needle.push_bytes(arena[from..from + n])
+        let inside = false
+        let segment = false
+        for at in start..start + len {
+            if at + n > start + len { break }
+            let same = true
+            let same_path = true
+            for k in 0..n {
+                let x = lower(arena[at + k])
+                let y = lower(needle[k])
+                if x != y {
+                    same = false
+                    if !((x == '/' || x == '\\') && (y == '/' || y == '\\')) { same_path = false }
+                }
+            }
+            if same { inside = true }
+            let before = at == start || arena[at - 1] == '/' || arena[at - 1] == '\\'
+            let after = at + n < start + len && (arena[at + n] == '/' || arena[at + n] == '\\')
+            if same_path && before && after { segment = true }
+        }
+        assert contains_ignore_case(arena, start, len, needle) == inside
+        assert path_contains_segment(arena, start, len, needle) == segment
+    }
 }
 
 test "directory distance: fff's calculate_distance_penalty cases" {
@@ -153,6 +513,15 @@ test "directory distance: fff's calculate_distance_penalty cases" {
     assert deep.penalty("elsewhere/") == -20
 }
 
+test "terminal output: control characters are shown, not sent" {
+    let out = std.bytes.Bytes.new()
+    push_visible(mut out, "a\x1b[2Jb\r\n\tc\x7f", false)
+    assert std.slice.eq(out, "a\\x1B[2Jb\\x0D\\x0A\\x09c\\x7F")
+    out.clear()
+    push_visible(mut out, "\tcaf\u{e9} \u{9b}31m \u{a0}", true)
+    assert std.slice.eq(out, "\tcaf\u{e9} \\x9B31m \u{a0}")
+}
+
 test "literal finder: exact and ASCII case-insensitive" {
     let text = "let controller = Controller::new(0); // CONTROLLER_x and a long tail so the vector loop runs at least once......"
     let exact = Finder.new("Controller", false)
@@ -167,10 +536,45 @@ test "literal finder: exact and ASCII case-insensitive" {
     assert sym.find("xxA@Bxx-------------------------------------------------------------------", 0, 74) == 74
 }
 
+test "literal finder: the first occurrence, on generated text" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // few distinct bytes, among them pairs that differ only in the case bit without being letters
+    let bytes: [u8] = "aAbBcC@`[{\n-x"
+    for round in 0..3000 {
+        let alphabet = 2 + rng.below(bytes.len() - 1)
+        let hay: Vec<u8> = []
+        for i in 0..rng.below(200) { hay.push(bytes[rng.below(alphabet)]) }
+        let needle: Vec<u8> = []
+        let n = 1 + rng.below(if rng.below(4) == 0 { 45 } else { 5 })
+        if hay.len() >= n && rng.below(3) != 0 {
+            let at = rng.below(hay.len() - n + 1)
+            for i in 0..n { needle.push(hay[at + i]) }
+        } else {
+            for i in 0..n { needle.push(bytes[rng.below(alphabet)]) }
+        }
+        let fold = rng.below(2) == 0
+        let from = rng.below(hay.len() + 1)
+        let to = from + rng.below(hay.len() - from + 1)
+        let expect = to
+        let at = from
+        while at + n <= to && expect == to {
+            let same = true
+            for i in 0..n {
+                let x = hay[at + i]
+                let y = needle[i]
+                if (if fold { lower(x) } else { x }) != (if fold { lower(y) } else { y }) { same = false }
+            }
+            if same { expect = at }
+            at += 1
+        }
+        assert Finder.new(needle, fold).find(hay, from, to) == expect
+    }
+}
+
 test "grep line engine: one match per line, 1-based lines, column of the first hit" {
     let src = "alpha\nbeta needle and needle\n\r\ngamma\nlast needle"
     let out = GrepLines.new()
-    let n = search_buffer(Finder.new("needle", true), src, src.len(), 0, 7, 0, 0, mut out)
+    let n = search_buffer(Finder.new("needle", true), src, src.len(), 11, 0, 7, 0, 0, mut out)
     assert n == 2 && out.matches.len() == 2
     let a = out.matches[0]
     assert a.line == 2 && a.col == 5 && a.byte_offset == 6 && a.file == 7
@@ -179,10 +583,10 @@ test "grep line engine: one match per line, 1-based lines, column of the first h
     let b = out.matches[1]
     assert b.line == 5 && b.col == 5 && b.byte_offset == 37 && std.slice.eq(out.line(b), "last needle")
     let capped = GrepLines.new()
-    assert search_buffer(Finder.new("needle", true), src, src.len(), 1, 7, 0, 0, mut capped) == 1
+    assert search_buffer(Finder.new("needle", true), src, src.len(), 11, 1, 7, 0, 0, mut capped) == 1
     // overlapping occurrences are all reported, like fff's `for_each_occurrence`
     let over = GrepLines.new()
-    assert search_buffer(Finder.new("aa", true), "xaaax", 5, 0, 0, 0, 0, mut over) == 1
+    assert search_buffer(Finder.new("aa", true), "xaaax", 5, 1, 0, 0, 0, 0, mut over) == 1
     assert over.matches[0].span_count == 2 && over.span_start(over.matches[0], 1) == 2
 }
 
@@ -191,4 +595,53 @@ test "grep text: backslash escapes and constraint-only queries" {
     assert std.slice.eq(Query.parse("foo bar", true).grep_text(), "foo bar")
     assert std.slice.eq(Query.parse("*.ts Disposable", true).grep_text(), "Disposable")
     assert std.slice.eq(Query.parse("x?", true).grep_text(), "x?")
+}
+
+test "smart case: an uppercase letter of any alphabet makes a grep case-sensitive" {
+    for t in ["a B", "Écran", "cafÉ", "Ωmega", "Жук"] { assert any_uppercase(t) }
+    for t in ["", "ab 1_", "écran", "café ß", "ωmega", "жук", "日本語"] { assert !any_uppercase(t) }
+}
+
+test "literal finder: repetitive text and needles, where candidates fail late" {
+    let rng = std.rand.seeded(11)
+    for round in 0..60 {
+        // a short unit repeated, with a few bytes changed
+        let unit = 1 + rng.below(4)
+        let hay: Vec<u8> = []
+        for i in 0..20000 + rng.below(20000) { hay.push("abAc".byte(i % unit)) }
+        for i in 0..rng.below(6) { hay[rng.below(hay.len())] = 'b' }
+        let n = 33 + rng.below(3000)
+        let at = rng.below(hay.len() - n)
+        let needle: Vec<u8> = []
+        for i in 0..n { needle.push(hay[at + i]) }
+        // mostly absent: the last byte is different
+        if rng.below(3) != 0 { needle[n - 1] = 'x' }
+        let f = Finder.new(needle, rng.below(2) == 0)
+        let from = rng.below(at + 1)
+        let hit = f.find(hay, from, hay.len())
+        assert hit == f.find_steadily(hay, from, hay.len())
+        assert hit <= at || needle[n - 1] == 'x'
+    }
+}
+
+test "very many words: the same page as the whole ranking" {
+    let q = ""
+    for i in 0..40 { q.push(if i % 2 == 0 { "ab " } else { "src " }) }
+    let paths: Vec<Vec<u8>> = []
+    let mtimes: Vec<u64> = []
+    for i in 0..300 {
+        let p: Vec<u8> = []
+        p.push_bytes("src/ab${i % 7}/cab${i}/abs.ts")
+        paths.push(p)
+        mtimes.push(i % 5)
+    }
+    let ix = index_of(paths, mtimes)
+    let query = Query.parse(q, false)
+    provide { std.tasks.PoolTasks } {
+        let all = search(ix, query, SearchOptions { limit: 0, lanes: .Avx2 })
+        let page = search(ix, query, SearchOptions { limit: 20, lanes: .Avx2 })
+        assert all.hits.len() == 300
+        assert page.hits.len() == 20
+        for i in 0..20 { assert page.hits[i].file == all.hits[i].file && page.hits[i].total == all.hits[i].total }
+    }
 }

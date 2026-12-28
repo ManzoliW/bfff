@@ -1,0 +1,43 @@
+# Security policy
+
+## Supported versions
+
+Only the latest release gets fixes. bfff builds with Blood 0.0.25.
+
+## Reporting a vulnerability
+
+Please report privately: on this repository's **Security** tab, choose **Report a vulnerability**. If that button is not there, open an issue that only asks for a private contact, without any details. Do not open a public issue for a problem that is not fixed yet. Include the bfff version, the command line, and a way to build the folder tree that triggers the problem.
+
+## What counts
+
+bfff reads folder trees, files and queries it does not control. These are in scope when any of them can cause it:
+
+- a crash (a Blood trap, exit code 101, or a signal), a hang, or memory use out of proportion to the input
+- printing contents of files outside the folder given on the command line, or reading any there other than ignore files and git's own files
+- output of `find` or `grep` that forges result lines or controls the terminal
+- wrong or missing results caused by hostile names or contents
+
+Out of scope: slow searches on very large trees; the programs in `bench/`, and the `index`, `fuzzy`, `frizbee` and `grep --queries` commands that exist for them, whose output is raw; bugs in Blood or its `walk` package (report those to Blood).
+
+## What bfff does about hostile trees
+
+- `package.blood` limits the program to files, environment variables, its own output and threads. If its Blood code tried to use the network or start a process, it would not compile.
+- Symbolic links are not followed, neither to folders nor to files. The one exception is `.git`: a link, or a `gitdir:` file, can name a repository elsewhere, and its ignore rules are then read.
+- Files are opened without blocking and checked to be regular files, so a named pipe cannot hang a search.
+- `find` and `grep` print control characters in names and lines as `\xNN`.
+- Files over 10 MiB are not searched, and binary detection reads at most 4 KiB of a file.
+- Files and folders that cannot be read are counted and reported, not skipped silently.
+- `bench/hostile.sh` runs bfff on trees, files and queries made to crash, hang or mislead it, and CI runs that script on every change.
+
+## Limits you should know
+
+- Blood is pre-alpha. Its own policy says that the ownership checker "is early pre-alpha and still accepts some unsafe programs". bfff has no `unsafe` code and no native code of its own, but that is not a proof of memory safety.
+- bfff is not a sandbox. Its one dependency, Blood's `walk`, has file-system and environment access and is allowed to call native code (for a macOS system call that Linux builds do not use).
+- An index out of range or an integer overflow stops the program with exit code 101 instead of corrupting memory. If input can trigger that, it is a bug: please report it.
+- Large files are memory-mapped while they are searched. If another process truncates such a file during a search, bfff can die with a bus error.
+- Names that are not valid UTF-8 are not indexed.
+- Linux on x86-64 with AVX2 is the only tested platform.
+
+## Dependencies
+
+`walk`, from the Blood repository, is pinned in `package.lock` by tag, commit and BLAKE3 hash. `package.blood` pins the toolchain. CI checks the hash of every download and pins its actions by commit.

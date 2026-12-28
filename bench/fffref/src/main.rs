@@ -2,7 +2,7 @@
 // same line protocol as the Blood port, so the two can be diffed and timed.
 use fff_search::{
     FilePicker, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions,
-    PaginationArgs, QueryParser, parse_grep_query,
+    PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency, parse_grep_query,
 };
 use std::hint::black_box;
 
@@ -10,7 +10,7 @@ use std::hint::black_box;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn picker(dir: &str) -> FilePicker {
     let path = std::fs::canonicalize(dir).expect("dir");
@@ -24,6 +24,26 @@ fn picker(dir: &str) -> FilePicker {
     .unwrap();
     p.collect_files().unwrap();
     p
+}
+
+/// fff as its Neovim plugin and MCP server run it: the content (bigram) index is on, and the
+/// first search waits until that index is complete. The watcher stays off.
+fn product_picker(dir: &str) -> SharedFilePicker {
+    let path = std::fs::canonicalize(dir).expect("dir");
+    let shared = SharedFilePicker::default();
+    let options = FilePickerOptions {
+        base_path: path.to_str().unwrap().into(),
+        enable_mmap_cache: true,
+        enable_content_indexing: true,
+        watch: false,
+        ..Default::default()
+    };
+    FilePicker::new_with_shared_state(shared.clone(), SharedFrecency::default(), options).unwrap();
+    shared.wait_for_scan(Duration::from_secs(300));
+    while !shared.read().unwrap().as_ref().unwrap().get_scan_progress().is_warmup_complete {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    shared
 }
 
 fn stats(mut v: Vec<u128>) -> (u128, u128) {
@@ -65,6 +85,7 @@ fn main() {
     let mut current: Option<String> = None;
     let mut queries = String::new();
     let mut show = true;
+    let mut product = false;
     let mut i = 3;
     while i < a.len() {
         match a[i].as_str() {
@@ -74,17 +95,23 @@ fn main() {
             "--current" => { current = Some(a[i + 1].clone()); i += 1 }
             "--queries" => { queries = std::fs::read_to_string(&a[i + 1]).unwrap(); i += 1 }
             "--quiet" => show = false,
+            "--product" => product = true,
+            // fff indexes on half of the cores unless told otherwise
+            "--all-cores" => fff_search::set_full_parallel_indexing(true),
             other => panic!("unknown arg {other}"),
         }
         i += 1;
     }
     let t0 = Instant::now();
-    let p = picker(dir);
+    let shared = product.then(|| product_picker(dir));
+    let guard = shared.as_ref().map(|s| s.read().unwrap());
+    let own = (!product).then(|| picker(dir));
+    let p: &FilePicker = own.as_ref().unwrap_or_else(|| guard.as_ref().unwrap().as_ref().unwrap());
     let index_ns = t0.elapsed().as_nanos();
     match cmd {
         "index" => {
             for f in p.get_files() {
-                println!("{}\t{}\t{}\t{}", f.relative_path(&p), f.size, f.modified, f.is_binary() as u8);
+                println!("{}\t{}\t{}\t{}", f.relative_path(p), f.size, f.modified, f.is_binary() as u8);
             }
             eprintln!("index_ns\t{index_ns}\tfiles\t{}", p.get_files().len());
         }
@@ -117,7 +144,7 @@ fn main() {
                             "R\t{rank}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                             s.total, s.base_score, s.filename_bonus, s.distance_penalty,
                             s.current_file_penalty, s.path_alignment_bonus, s.match_type,
-                            f.relative_path(&p)
+                            f.relative_path(p)
                         );
                     }
                 }
@@ -156,7 +183,7 @@ fn main() {
                         for b in m.line_content.bytes() { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
                         println!(
                             "M\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                            r.files[m.file_index].relative_path(&p), m.line_number, m.col, m.byte_offset,
+                            r.files[m.file_index].relative_path(p), m.line_number, m.col, m.byte_offset,
                             spans, m.line_content.len(), h
                         );
                     }

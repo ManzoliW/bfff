@@ -1,0 +1,61 @@
+#!/bin/bash
+# Folder trees, files and queries made to crash, hang or mislead bfff. Needs no fff.
+#
+#   bench/hostile.sh [PATH_TO_BFFF]
+#
+# Every command gets 10 seconds and 3 GB of address space.
+set -u
+bfff=$(realpath "${1:-$(dirname "$0")/../bfff-bin}")
+ulimit -v 3000000
+work=$(mktemp -d); trap 'cd /; chmod -R u+rwX "$work"; rm -rf "$work"' EXIT
+cd "$work"
+failed=0
+expect() { # name, exit code, text that stdout and stderr must contain, command...
+  local name=$1 code=$2 text=$3 out got; shift 3
+  out=$(timeout -s KILL 10 "$bfff" "$@" 2>&1 | tr -d '\0'; exit "${PIPESTATUS[0]}"); got=$?
+  if [ $got = "$code" ] && [[ $out == *"$text"* ]]; then echo "PASS  $name"
+  else echo "FAIL  $name: exit $got, expected $code and '$text', got: ${out:0:300}"; failed=1; fi
+}
+tree() { cd "$work"; [ ! -e t ] || chmod -R u+rwX t; rm -rf t; mkdir -p t/sub; echo needle > t/a.txt; echo needle > t/sub/b.txt; }
+repo() { mkdir -p t/.git/{objects,refs,info}; echo 'ref: refs/heads/main' > t/.git/HEAD; }
+both='2 matching lines in 2 files (2 of 2'
+
+# ignore files and repositories that never end, block or lead nowhere
+tree; repo; ln -s /dev/zero t/.gitignore;         expect ".gitignore is an endless device" 0 "a.txt:1:1:needle" grep t needle
+tree; repo; mkfifo t/.gitignore t/.ignore;        expect "ignore files are named pipes" 0 "$both" grep t needle
+tree; repo; truncate -s 20G t/.gitignore;         expect ".gitignore has 20 GB" 0 "a.txt:1:1:needle" grep t needle
+tree; repo; ln -s /dev/zero t/.git/info/exclude;  expect "info/exclude is an endless device" 0 "$both" grep t needle
+tree; ln -s /dev/zero t/.git;                     expect ".git is an endless device" 0 "$both" grep t needle
+tree; ln -s .git t/.git;                          expect ".git is a link to itself" 0 "$both" grep t needle
+tree; mkfifo t/.git;                              expect ".git is a named pipe" 0 "$both" grep t needle
+tree; truncate -s 20G t/.git;                     expect ".git is a file of 20 GB" 0 "$both" grep t needle
+tree; echo 'gitdir: /dev' > t/.git;               expect ".git names /dev" 0 "$both" grep t needle
+
+# files
+tree; mkfifo t/pipe.txt t/pipe.blp;               expect "named pipes" 0 "$both" grep t needle
+tree; truncate -s 40G t/huge.blp t/huge.txt;      expect "files of 40 GB" 0 "2 matching lines in 2 files" grep t needle
+tree; ln -s /etc/passwd t/l.txt; ln -s / t/root;  expect "links are not followed" 0 "2 files indexed" find t txt
+tree; printf 'needle \033[2J\n' > t/c.txt;        expect "control characters in a line" 0 'needle \x1B[2J' grep t needle
+tree; echo needle > "t/$(printf 'n\n\033[2J.txt')"; expect "control characters in a name" 0 'n\x0A\x1B[2J.txt' find t txt
+if [ "$(id -u)" != 0 ]; then
+  tree; chmod 000 t/a.txt;                        expect "unreadable file" 0 "1 files could not be read and were not searched" grep t needle
+  tree; chmod 000 t/sub;                          expect "unreadable folder" 0 "1 files or folders could not be read" grep t needle
+  tree; chmod 444 t/sub;                          expect "folder that cannot be entered" 0 "1 files or folders could not be read" grep t needle
+fi
+
+# sizes
+tree; for _ in $(seq 1500); do mkdir d; cd d; done; echo needle > x; cd "$work"; mv d t/
+expect "1,500 nested folders" 0 "3 matching lines in 3 files" grep t needle
+mkdir home; printf '[core]\n\texcludesFile = %s/rules\n' "$work" > home/.gitconfig; echo '/a/rule' > rules
+HOME=$work/home expect "1,500 nested folders and the user's own ignore rules" 0 "3 matching lines in 3 files" grep t needle
+tree; for _ in $(seq 1000); do echo needle; done > t/many.txt
+expect "--limit 0 shows every line" 0 "1002 matching lines in 3 files" grep t needle --limit 0
+expect "the largest limit" 0 "3 files indexed" find t txt --limit 18446744073709551615
+for i in $(seq 200); do echo x > t/ab_$i.txt; done
+expect "8,000 words" 0 "203 files indexed" find t "$(yes ab | head -8000 | tr '\n' ' ')"
+tree; yes ab | tr -d '\n' | head -c 8000000 > t/ab.txt
+expect "a long pattern that almost matches everywhere" 1 "0 matching lines" grep t "$(yes ab | tr -d '\n' | head -c 16000)bb"
+expect "100 KB query" 1 "3 files indexed" find t "$(head -c 100000 /dev/zero | tr '\0' a)"
+
+[ $failed = 0 ] && echo "ALL PASSED"
+exit $failed
