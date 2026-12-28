@@ -6,12 +6,16 @@
 
 Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 6,000 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
 
-On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 5 CPUs](#benchmarks) with 4 threads:
+On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 6 CPUs](#benchmarks) with 4 threads:
 
-- **Fuzzy file search runs at 1.7–2.9x fff's speed**, because bfff ranks only the files that can still reach the page.
-- **The index builds at 1.5–2.1x fff's speed**, and the process needs about half the memory.
-- **Grep that has to read every file is about even**: 0.97–1.15x with 4 threads and 0.90–1.08x with one, where fff is up to 11% faster.
-- **With a [content index](#content-index), most files need not be read.** fff's plugins always use one; in bfff it is an option. With one on each side, bfff was ready 2.2–2.5x sooner, found the first page at least 1.4x faster, and needed 44 MB instead of 221–275 on VS Code and 104 MB instead of 226–312 on Linux.
+- **Fuzzy file search runs at 1.7–3.3x fff's speed**, because bfff ranks only the files that can still reach the page.
+- **The index builds at 1.5–2.2x fff's speed**, and the process needs about half the memory.
+- **Grep that has to read every file is about even**: 0.92–1.16x with 4 threads and 0.90–1.08x with one, where fff is up to 11% faster.
+- **With a [content index](#content-index), most files need not be read.** fff's plugins always use one; in bfff it is an option. With one on each side, bfff was ready 2.2–3.4x sooner, found the first page at least 1.4x faster, and needed 44 MB instead of 221–275 on VS Code and 104 MB instead of 226–314 on Linux.
+- **Against other tools,** `bfff grep` takes less time than ripgrep, but `bfff find` takes up to 1.9x as long as `rg --files | fzf`. [The numbers](#against-ripgrep-and-fzf).
+
+> [!WARNING]
+> **Did you build bfff 0.2.0 or 0.3.0 with Clang 18?** That is what `apt install clang` gives you on Ubuntu 24.04. Clang 18 can miscompile one line of those versions. Fuzzy search then leaves out some files, repeats others, and changes its order from run to run. Update to 0.3.1 and build again. `clang --version` shows which one you have; Clang 16, 17, 19, 20 and 21 were not affected.
 
 This is a port of the search engine, not of the whole product: there is no file watcher, frecency, regex grep, MCP server or editor plugin. Read [what is ported](#what-is-ported) before relying on it.
 
@@ -31,7 +35,7 @@ Needs Blood 0.0.25 (Clang 16+) on Linux x86-64 with AVX2.
 ```sh
 git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
-blood test                      # 30 tests
+blood test --release            # 30 tests, on optimized code
 blood build -o bfff-bin         # release build
 ```
 
@@ -95,59 +99,57 @@ blood build --pgo use=/tmp/pgo/merged.profdata -o bfff-bin
 
 Every number compares bfff with the real fff, built from the ported revision and called through a small Rust program (`bench/fffref`). Speed is fff's time divided by bfff's: above 1x, bfff is faster.
 
-**Range over 13 runs on 5 different CPUs, both repositories:**
+**Range over 17 runs on 6 different CPUs, both repositories:**
 
 | | 1 thread | 4 threads |
 |---|---:|---:|
-| Fuzzy file search | **2.4–4.2x** | **1.7–2.9x** |
-| Index build | **1.3–1.6x** | **1.5–2.1x** |
+| Fuzzy file search | **2.4–4.3x** | **1.7–3.3x** |
+| Index build | **1.3–1.6x** | **1.5–2.2x** |
 | Index build, fff told to use every core | – | **1.06–1.60x** |
-| Grep, no match (reads every file) | **0.90–1.00x** | **0.97–1.09x** |
+| Grep, no match (reads every file) | **0.90–1.00x** | **0.92–1.16x** |
 | Grep, all matches | **0.95–1.08x** | **0.97–1.15x** |
 
-CPUs: AMD EPYC 9V45 (AVX-512); AMD EPYC 9V74 (AVX-512); AMD EPYC 7763 (AVX2); 13th Gen Intel Core i5-13450HX (AVX2); Intel Xeon 6975P-C (AVX-512). The lead in fuzzy search depends on the CPU, and is smallest on the Intel Xeon. Four of the runs used the build before the last fixes, which is just as fast; they are included because the slowest results are among them.
+CPUs: AMD EPYC 9355P (AVX-512); AMD EPYC 9V45 (AVX-512); AMD EPYC 9V74 (AVX-512); AMD EPYC 7763 (AVX2); 13th Gen Intel Core i5-13450HX (AVX2); Intel Xeon 6975P-C (AVX-512). The lead in fuzzy search depends on the CPU, and is smallest on the Intel Xeon. Only the four runs on the EPYC 9355P used 0.3.1. The others used 0.2.0 or builds before 0.3.0, whose fuzzy search was about 1.1x slower; they are included because the slowest results are among them.
 
-**Two of those runs in detail**, one per repository. Milliseconds, fff → bfff, summed over the queries of a workload, with fff using the mimalloc allocator as in its releases:
+**bfff 0.3.1 in detail**, on the EPYC 9355P. Milliseconds, fff → bfff, summed over the queries of a workload, with fff using the mimalloc allocator as in its releases:
 
 | | VS Code, 1 thread | VS Code, 4 threads | Linux, 1 thread | Linux, 4 threads |
 |---|---:|---:|---:|---:|
-| Fuzzy file search | 51.9 → 12.5, **4.13x** | 17.5 → 6.52, **2.69x** | 111 → 40.3, **2.76x** | 42.1 → 20.7, **2.03x** |
-| Index build | 125 → 92.9, **1.35x** | 75.9 → 49.5, **1.53x** | 531 → 381, **1.39x** | 285 → 166, **1.72x** |
-| Index build, fff told to use every core | – | 59.9 → 49.4, **1.21x** | – | 221 → 161, **1.37x** |
-| Grep, no match (reads every file) | 65.0 → 69.5, **0.94x** | 23.9 → 24.0, **0.99x** | 581 → 618, **0.94x** | 227 → 217, **1.05x** |
-| Grep, all matches | 147 → 147, **1.00x** | 52.4 → 51.7, **1.01x** | 1247 → 1266, **0.99x** | 486 → 452, **1.07x** |
+| Fuzzy file search | 51.8 → 12.1, **4.27x** | 16.0 → 5.08, **3.15x** | 74.0 → 22.1, **3.34x** | 22.0 → 7.97, **2.76x** |
+| Index build | 115 → 91.7, **1.26x** | 67.5 → 35.4, **1.91x** | 375 → 290, **1.29x** | 198 → 104, **1.90x** |
+| Index build, fff told to use every core | – | 46.6 → 39.9, **1.17x** | – | 120 → 106, **1.14x** |
+| Grep, no match (reads every file) | 62.7 → 65.0, **0.96x** | 20.9 → 20.8, **1.00x** | 440 → 460, **0.96x** | 147 → 148, **0.99x** |
+| Grep, all matches | 142 → 134, **1.06x** | 45.6 → 40.4, **1.13x** | 985 → 966, **1.02x** | 334 → 313, **1.07x** |
 
 These two are faster mostly because bfff does less work, not because its code runs faster. bfff keeps the files sorted by time and stops when the page is full; fff could do the same:
 
 | | VS Code, 1 thread | VS Code, 4 threads | Linux, 1 thread | Linux, 4 threads |
 |---|---:|---:|---:|---:|
-| File search with filters only | 2.89 → 0.53, **5.48x** | 1.44 → 0.51, **2.81x** | 13.2 → 2.99, **4.42x** | 7.18 → 3.00, **2.39x** |
-| Grep, first page of 50 | 5.75 → 2.66, **2.16x** | 2.86 → 1.15, **2.48x** | 14.9 → 5.47, **2.72x** | 8.64 → 2.56, **3.37x** |
+| File search with filters only | 2.95 → 0.527, **5.60x** | 1.37 → 0.535, **2.55x** | 8.96 → 1.79, **5.00x** | 4.38 → 1.74, **2.51x** |
+| Grep, first page of 50 | 5.59 → 2.12, **2.64x** | 3.08 → 1.10, **2.80x** | 9.58 → 3.13, **3.06x** | 5.20 → 1.60, **3.25x** |
 
 Starting the program, building the index and answering one query:
 
 | | VS Code, 1 thread | VS Code, 4 threads | Linux, 1 thread | Linux, 4 threads |
 |---|---:|---:|---:|---:|
-| Index, then one file search | 128 → 94.3, **1.35x** | 76.8 → 46.7, **1.65x** | 512 → 385, **1.33x** | 291 → 171, **1.70x** |
-| Index, then one grep of every file | 315 → 216, **1.45x** | 184 → 89.0, **2.07x** | 1154 → 1031, **1.12x** | 570 → 400, **1.43x** |
-
-VS Code ran on AMD EPYC 9V45 96-Core Processor, Linux on AMD EPYC 7763 64-Core Processor.
+| Index, then one file search | 122 → 93.5, **1.30x** | 70.3 → 38.1, **1.84x** | 412 → 318, **1.29x** | 250 → 124, **2.02x** |
+| Index, then one grep of every file | 301 → 204, **1.48x** | 157 → 80.4, **1.95x** | 984 → 859, **1.15x** | 428 → 254, **1.68x** |
 
 ### With a content index
 
-fff's Neovim plugin and MCP server also index the *contents* of all files when they start, so that a grep reads only files that can match. The tables above are without it. bfff does the same with `--content-index`, in [its own way](#content-index). 4 threads, milliseconds, fff → bfff, with fff using mimalloc as in its releases. VS Code ran on an AMD EPYC 9V45, Linux on an Intel Xeon 6975P-C:
+fff's Neovim plugin and MCP server also index the *contents* of all files when they start, so that a grep reads only files that can match. The tables above are without it. bfff does the same with `--content-index`, in [its own way](#content-index). 4 threads, milliseconds, fff → bfff, bfff 0.3.1 on the same EPYC 9355P, with fff using mimalloc as in its releases:
 
 | | VS Code | Linux |
 |---|---:|---:|
-| Until ready (index of paths and contents; fff also fills its file cache) | 319 → 144, **2.21x** | 1430 → 641, **2.23x** |
-| A word that is nowhere | 0.34 → 0.15, **2.3x** | 14.1 → 0.11, **126x** |
-| `registerSingleton` / `netif_carrier_off` | 0.34 → 0.13, **2.6x** | 9.07 → 0.89, **10x** |
-| The same, mistyped, nowhere | 5.40 → 0.14, **38x** | 69.4 → 0.70, **99x** |
-| `TODO` | 0.47 → 0.13, **3.6x** | 1.41 → 0.038, **37x** |
-| `Controller` | 0.31 → 0.049, **6.3x** | 1.84 → 0.53, **3.5x** |
-| Peak memory | 275 → 44 MB | 312 → 103 MB |
+| Until ready (index of paths and contents; fff also fills its file cache) | 320 → 112, **2.87x** | 1446 → 429, **3.37x** |
+| A word that is nowhere | 0.30 → 0.035, **8.7x** | 7.41 → 0.090, **82x** |
+| `registerSingleton` / `netif_carrier_off` | 0.29 → 0.13, **2.3x** | 8.62 → 0.60, **14x** |
+| The same, mistyped, nowhere | 4.15 → 0.26, **16x** | 53.1 → 0.44, **119x** |
+| `TODO` | 0.46 → 0.12, **3.7x** | 1.47 → 0.032, **45x** |
+| `Controller` | 0.32 → 0.044, **7.2x** | 1.87 → 0.43, **4.3x** |
+| Peak memory | 253 → 43 MB | 314 → 104 MB |
 
-The searches are first pages of 50 matches. Over all five runs (these two, two with the system allocator, one on the laptop), time until ready is 2.16–2.53x and the first page 1.4–173x. The lowest is the word that is nowhere in VS Code on the Xeon, 0.63 → 0.44. The large ratios are mostly differences of a few milliseconds that nobody notices; on Linux, a mistyped word goes from 69 ms to under 1. Five words are a small sample: how long a word takes depends on which files happen to share its groups.
+The searches are first pages of 50 matches. Over the four runs of 0.3.1 (these two and two with the system allocator), time until ready is 2.87–3.40x and the first page 2.3–126x. Five runs of an earlier build on other CPUs gave 2.16–2.53x and 1.4–173x. The lowest is the word that is nowhere in VS Code on an Intel Xeon, 0.63 → 0.44. The large ratios are mostly differences of a few milliseconds that nobody notices; on Linux, a mistyped word goes from 53 ms to under 1. Five words are a small sample: how long a word takes depends on which files happen to share its groups.
 
 Against fff *with* its index, bfff *without* one is far slower at rare words: 0.02x for a word that is nowhere in VS Code and 0.08x in Linux, on GitHub's machines.
 
@@ -157,27 +159,64 @@ Against fff *with* its index, bfff *without* one is far slower at rare words: 0.
 |---|---:|---:|
 | Without an index | 63–93 | 251–369 |
 | With `--indexed` | 33–54 | 95–162 |
-| The command that saves the index | 156–223 | 693–1040 |
-| Size of the index | 15.7 MB | 72.6 MB |
+| The command that saves the index | 122–223 | 475–1040 |
+| Size of the index | 15.6 MB | 73.2 MB |
 
 Most of the remaining time goes into walking the folders, which has to happen every time to notice changes.
 
+### Against ripgrep and fzf
+
+Many people search with these two, so here is how bfff 0.3.1 compares with ripgrep 16.0.0 and fzf 0.77.0 on the same EPYC 9355P ([`bench/rivals.py`](./bench/rivals.py), medians of 10 rounds, milliseconds).
+
+**Contents: bfff is faster.** These are whole commands that print every matching line. Both find the same lines; ripgrep ran as `rg -F -S -n --column --max-filesize 10M`, which is what bfff does.
+
+| Every matching line, 4 threads | ripgrep | `bfff grep` | `bfff grep --indexed` |
+|---|---:|---:|---:|
+| VS Code, a word that is nowhere (0 lines) | 78 | 70 | 39 |
+| VS Code, `registerSingleton` (1,381 lines) | 77 | 67 | 43 |
+| VS Code, `TODO` (1,678 lines) | 82 | 72 | 41 |
+| VS Code, `controller` (13,447 lines) | 87 | 70 | 48 |
+| Linux, a word that is nowhere (0 lines) | 273 | 250 | 116 |
+| Linux, `netif_carrier_off` (711 lines) | 293 | 257 | 114 |
+| Linux, `TODO` (6,405 lines) | 282 | 248 | 115 |
+| Linux, `controller` (90,950 lines) | 359 | 293 | 203 |
+
+ripgrep takes 1.1–1.5x as long as bfff, and 1.8–3.1x as long as bfff with a saved index, with 1 and 4 threads. ripgrep also has regular expressions, context lines, encodings and much more.
+
+**File names: bfff often loses.** The first two columns are whole commands that print the 50 best paths. The others only rank a list that is already in memory. The two programs rank by different rules, so their results differ.
+
+| 4 threads | `rg --files \| fzf` | `bfff find` | fzf, matching only | bfff, first 50 | bfff, every match |
+|---|---:|---:|---:|---:|---:|
+| VS Code, `mo` | 34 | 37 | 1.90 | 0.36 | 5.14 |
+| VS Code, `controller` | 41 | 41 | 2.08 | 0.44 | 5.20 |
+| VS Code, `contrller` | 40 | 39 | 2.17 | 0.58 | 5.41 |
+| VS Code, `editorservice` | 34 | 38 | 0.57 | 2.35 | 4.50 |
+| VS Code, `src/vs/workbench` | 38 | 38 | 4.36 | 0.59 | 4.94 |
+| Linux, `mo` | 62 | 105 | 4.56 | 0.85 | 24.5 |
+| Linux, `controller` | 54 | 104 | 1.14 | 0.89 | 2.34 |
+| Linux, `contrller` | 66 | 118 | 1.23 | 1.07 | 4.25 |
+| Linux, `makefile` | 55 | 102 | 1.15 | 0.80 | 3.38 |
+| Linux, `drivers/net` | 58 | 98 | 5.46 | 2.27 | 13.0 |
+
+`bfff find` takes about as long as `rg --files | fzf` on VS Code and 1.7–1.9x as long on Linux. Listing the files is what costs the time (on Linux 115 ms against 51): bfff also asks the system for the size and time of every file, because its ranking needs them. When ranking alone, bfff is usually faster for the first page and usually slower when it returns every match.
+
 ### Memory and size
 
-With 4 threads, a process that builds the index and runs one file search peaks at **7.4–7.7 MB** on VS Code and **14.8–14.9 MB** on Linux. fff takes about 14 and 28 MB with the system allocator, 53–55 and 71–73 MB with mimalloc.
+With 4 threads, a process that builds the index and runs one file search peaks at **7.4–7.7 MB** on VS Code and **14.6–14.9 MB** on Linux. fff takes about 14 and 28 MB with the system allocator, 47–55 and 61–73 MB with mimalloc.
 
 The program is one file of 1.1 MB. The Rust test program is 11.2 MB, but that is not a fair comparison: it includes libgit2, LMDB and the file watcher, for features bfff does not have.
 
 ### How it was measured
 
 - [`bench/bench.py`](./bench/bench.py) on VS Code 1.151.1 and Linux 7.4. Both programs get the same cores and the same number of threads, and take turns: 10 rounds of 15 timed calls after a warm-up (20 rounds of 11 on the laptop), median of the rounds. Every output is compared first.
-- The queries are fff's own benchmark queries plus a typo, a mixed-case and a long path query. Per query, fuzzy search ranges from 0.93x to 7.6x.
+- The queries are fff's own benchmark queries plus a typo, a mixed-case and a long path query. Per query, fuzzy search ranges from 0.93x to 7.9x.
 - fff: rustc 1.101.0, fat LTO, one codegen unit, default features. bfff: `blood build` with Blood 0.0.25, default options.
 - fff indexes on half of the cores by design, which is why there are two index rows.
 - Files are in the operating system's cache. fff's frecency, git status and file watcher were off, since bfff has no counterpart.
-- bfff against a copy of itself measures 0.97x to 1.02x on GitHub's machines and 0.96x to 1.03x on the laptop. Differences of that size mean nothing.
+- The EPYC 9355P is a virtual server that was also doing other work; both programs shared 4 of its 8 cores. The other server runs are on GitHub's machines.
+- bfff against a copy of itself measures 0.97x to 1.02x on GitHub's machines, 0.96x to 1.03x on the laptop and 0.93x to 1.08x on the EPYC 9355P. Differences of that size mean nothing.
 
-The complete tables and the raw data of all runs are in [`bench/results`](./bench/results). The runs with content indexes are the four in `content-index` and `laptop-vscode-content.json`.
+The complete tables and the raw data of all runs are in [`bench/results`](./bench/results). The runs of 0.3.1, also against ripgrep and fzf, are in `0.3.1`. The earlier ones with content indexes are the four in `content-index` and `laptop-vscode-content.json`.
 
 ### Run it yourself
 
@@ -185,6 +224,7 @@ The complete tables and the raw data of all runs are in [`bench/results`](./benc
 cargo build --release --locked --manifest-path bench/fffref/Cargo.toml
 bench/corpora.sh corpora                       # downloads VS Code 1.151.1 and Linux 7.4
 bench/bench.py vscode=corpora/vscode linux=corpora/linux > results.md
+bench/rivals.py vscode=corpora/vscode linux=corpora/linux   # needs rg and fzf
 ```
 
 The [Benchmark workflow](./.github/workflows/bench.yml) does the same on GitHub.
@@ -210,6 +250,8 @@ The [Benchmark workflow](./.github/workflows/bench.yml) does the same on GitHub.
 | Grep: file, line, column, offset, highlights and text, page of 50, 1, 2 and 4 threads | 500 queries, identical | 500 queries, identical |
 | Grep, pages of 1 and 1,000 (125 queries) and of 1,000,000 (5 queries), 1, 2 and 4 threads | identical | identical |
 
+The unit tests run on both the unoptimized and the optimized build. 0.3.1 also passed all of the checks above when built with Clang 18, on an AMD EPYC 9355P.
+
 The four grep checks also run with `--content-index` and with a saved index (`--indexed`), and must give the same output as fff.
 
 It also compares the index on 400 random folder trees with nested and broken repositories, worktrees, submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders and similar input, and checks that it answers in time and says what it could not read. [`bench/fuzz_saved.py`](./bench/fuzz_saved.py) saves content indexes, then changes the files in ways that are easy to miss (same size and time, swapped, renamed over, linked, rewritten while they are indexed) or damages the index, and compares every grep with one that uses no index.
@@ -227,7 +269,7 @@ None of this changes the output; the comparison with fff above runs on the final
 
 | Change | Effect |
 |---|---|
-| **Fuzzy search ranks only what can reach the page.** fff scores every path that passes its prefilter and then selects the best. bfff scans eight paths at a time with a bit-parallel filter that also gives an upper bound for each path's final score, and keeps the best hits so far in a bounded heap. A path whose bound is below the worst hit on the page never reaches Smith-Waterman. | fuzzy searches take 24–57% of fff's time, depending on the CPU and the repository; 0.1.0 took 85–97% on the laptop |
+| **Fuzzy search ranks only what can reach the page.** fff scores every path that passes its prefilter and then selects the best. bfff scans eight paths at a time with a bit-parallel filter that also gives an upper bound for each path's final score, and keeps the best hits so far in a bounded heap. A path whose bound is below the worst hit on the page never reaches Smith-Waterman. | fuzzy searches take 23–57% of fff's time, depending on the CPU and the repository; 0.1.0 took 85–97% on the laptop |
 | **The index is built by workers that share folders.** A worker that finds others waiting hands out the subfolders of the one it is in. Before, one thread walked and the others read file sizes and times. | laptop, 16 threads, before → after: VS Code 40 → 21 ms, Linux 123 → 46 ms |
 | **Grep tests three rare bytes of the pattern**, chosen with fff's frequency table, instead of a pair; workers take files one after another instead of in batches that wait for the slowest. | first pages in a fifth to a half of fff's time |
 | **Folder and text filters compare 32 positions at a time.** | laptop, `src/ !test`, before → after: 1.45 → 0.39 ms |
@@ -324,14 +366,14 @@ Known differences inside the ported area:
 - `main.blood` - Command line.
 - `bfff_tests.blood` - Unit tests (fff's and frizbee's own expectations where they apply).
 - `bfff_bench_tests.blood` - Benchmarks of the hot loops, for `blood bench bfff_bench_tests.blood`.
-- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `fuzz_index.py`, `hostile.sh`, `corpora.sh`.
+- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `rivals.py`, `fuzz_index.py`, `hostile.sh`, `corpora.sh`.
 - `assets/` - Logo and social preview image.
 
 ## Contributing
 
 Bug reports and pull requests are welcome. Before you open one:
 
-- `blood test` must pass.
+- `blood test` and `blood test --release` must pass.
 - If you change the index, matcher, ranking or grep, `bench/verify.sh` must still end with `ALL IDENTICAL`, and `bench/hostile.sh` with `ALL PASSED`.
 - If you claim a speedup, include `bench/bench.py` results from before and after.
 
