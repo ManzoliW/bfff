@@ -22,6 +22,8 @@ priv const WRONG_VERSION: i64 = -32022
 priv const MAX_MESSAGE: u64 = 4 << 20
 priv const MAX_RESULTS: u64 = 200
 priv const MAX_OFFSET: u64 = 100_000
+/// For each text argument: the search takes time for every word, in every file.
+priv const MAX_TEXT: u64 = 1000
 /// Longer lines are cut to about this many bytes around the match.
 priv const MAX_LINE_SHOWN: u64 = 200
 
@@ -254,7 +256,10 @@ priv fn check_names(args: std.json.Value, known: [str]) fails { BadCall } {
 
 priv fn text_arg(args: std.json.Value, name: str, needed: bool) -> str fails { BadCall } {
     if args.get_view(name) is .Some(v) && !v.is_null() {
-        if v.as_str() is .Some(text) { return text }
+        if v.as_str() is .Some(text) {
+            if text.len() > MAX_TEXT { fail BadCall { msg: "`$name` is longer than $MAX_TEXT bytes" } }
+            return text
+        }
         fail BadCall { msg: "`$name` has to be a string" }
     }
     if needed { fail BadCall { msg: "`$name` is missing" } }
@@ -288,6 +293,11 @@ priv fn mcp_find(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     check_names(args, ["query", "limit", "offset"])?
     let q = Query.parse(text_arg(args, "query", true)?, false)
     no_glob(q.constraints)?
+    for i in 0..q.parts.len() {
+        for k in 0..q.parts[i].len() {
+            if q.parts[i].byte(k) >= 128 { fail BadCall { msg: "`query` can only have ASCII letters. Leave the others out, names that have them are still found." } }
+        }
+    }
     let limit = count_arg(args, "limit", 20, 1, MAX_RESULTS)?
     let offset = count_arg(args, "offset", 0, 0, MAX_OFFSET)?
     // as for `bfff find`

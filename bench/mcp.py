@@ -91,6 +91,8 @@ def make_tree(d):
         "src/net/client_test.ts": "import { NetClient } from './client'\n",
         "src/ui/button.tsx": "export const Button = 1 // net\n",
         "docs/guide.md": "Use NetClient.\n\ttabs\tand \x1b[31mcolours\n",
+        "escape.c": 'puts("done\\n");\n',
+        "café.txt": "über\n",
         "many.txt": "".join(f"needle {i}\n" for i in range(500)),
         "long.js": "a" * 5000 + "\n" + "é" * 150 + "findme" + "é" * 400 + "\n",
         ".gitignore": "ignored/\n",
@@ -184,7 +186,8 @@ def wrong_calls(program, d):
         ("find_files", {"query": "x", "limit": "many"}, "`limit` has to be"), ("find_files", {"query": "x", "offset": -1}, "`offset` has to be"),
         ("find_files", {"query": "x", "limit": 1e300}, "`limit` has to be"), ("find_files", {"query": "**/*.ts x"}, "is a glob"),
         ("grep", {}, "`pattern` is missing"), ("grep", {"pattern": ""}, "is empty"), ("grep", {"pattern": "a\nb"}, "one line"),
-        ("grep", {"pattern": "x", "filter": "*.{ts,tsx}"}, "is a glob"), ("grep", {"query": "x"}, "no argument `query`"),
+        ("find_files", {"query": "a " * 501}, "longer than"), ("grep", {"pattern": "a" * 1001}, "longer than"), ("grep", {"pattern": "a", "filter": "a " * 501}, "longer than"),
+        ("find_files", {"query": "café"}, "only have ASCII"), ("grep", {"pattern": "x", "filter": "*.{ts,tsx}"}, "is a glob"), ("grep", {"query": "x"}, "no argument `query`"),
     ]:
         text, note, failed = s.call(tool, **args)
         check(failed and text == "" and words in note, f"{tool} {args}: {note}")
@@ -218,6 +221,9 @@ def results(program, d):
     check(grep(pattern="// net", filter="*.tsx *.md").splitlines() == ["src/ui/button.tsx", "1: export const Button = 1 // net"], "extensions")
     check(grep(pattern="export", filter="button").splitlines()[0] == "src/ui/button.tsx", "a word in the path")
     check(grep(pattern="net/ *.ts") == "" and grep(pattern="!test") == "", "no constraints in the pattern")
+    check(grep(pattern='done\\n"') == 'escape.c\n1: puts("done\\n");\n', "a backslash and an n")
+    check(found(query="caf")[0] == "café.txt" and grep(pattern="über") == "café.txt\n1: über\n", f"other letters: {found(query='caf')} {grep(pattern='über')}")
+    check(s.call("find_files", query="ab " * 333)[2] is False and s.call("grep", pattern="x" * 1000)[2] is False, "as long as allowed")
     check(s.call("grep", pattern="qqzz")[1].startswith("No line matches in"), "nothing found")
     # nothing outside the folder
     check(grep(pattern="root:") == "", "links are not followed")

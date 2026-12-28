@@ -124,6 +124,8 @@ For clients with a configuration file:
 | `find_files` | `query` with the [constraints](#constraints) above, `limit` (20, at most 200), `offset` | Paths, best match first |
 | `grep` | `pattern`, always taken literally; `filter`: constraints, or words that have to be in the path; `limit` (50, at most 200), `offset` | Matching lines with their numbers, grouped by file, newest files first. Lines over 200 bytes are cut around the match |
 
+The texts can have up to 1,000 bytes.
+
 - **Results are never out of date.** Every call lists the folder again. On the laptop below, with VS Code's 21,577 files, `find_files` answers in 8 ms and `grep` in 13–41 ms.
 - **Nothing runs between calls**: no watcher, no index to refresh. The process then holds about 20 MB.
 - **The tools only read**, and only files below the folder. bfff makes no network connections. [`SECURITY.md`](./SECURITY.md) has the details.
