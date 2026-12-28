@@ -57,5 +57,14 @@ tree; yes ab | tr -d '\n' | head -c 8000000 > t/ab.txt
 expect "a long pattern that almost matches everywhere" 1 "0 matching lines" grep t "$(yes ab | tr -d '\n' | head -c 16000)bb"
 expect "100 KB query" 1 "3 files indexed" find t "$(head -c 100000 /dev/zero | tr '\0' a)"
 
+# a saved content index (bench/fuzz_saved.py damages them in more ways)
+export XDG_CACHE_HOME=$work/cache
+tree; expect "a new index" 0 "indexed the contents" grep t needle --indexed
+expect "a saved index" 0 "$both" grep t needle --indexed
+printf 'needle \033[2J\n' > t/a.txt; expect "a changed file" 0 'needle \x1B[2J' grep t needle --indexed
+for f in cache/bfff/*.index; do truncate -s 20G "$f"; done; expect "a saved index of 20 GB" 0 "2 matching lines in 2 files" grep t needle --indexed
+XDG_CACHE_HOME=/dev/null expect "no folder to save the index in" 0 "could not save the index" grep t needle --indexed
+XDG_CACHE_HOME= HOME= expect "no home folder" 0 "no place for an index" grep t needle --indexed
+
 [ $failed = 0 ] && echo "ALL PASSED"
 exit $failed

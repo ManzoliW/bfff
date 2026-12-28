@@ -34,6 +34,10 @@ jobs:
           ./bfff-bin grep . "fn Index.build" | grep -q "index.blood:"
       - name: Hostile folder trees, files and queries
         run: bash bench/hostile.sh ./bfff-bin
+      - name: Files that change after a content index was saved
+        run: |
+          python3 bench/fuzz_saved.py ./bfff-bin 1 100
+          python3 bench/fuzz_saved.py ./bfff-bin 2 100
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bfff-linux-x86_64

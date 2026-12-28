@@ -58,6 +58,11 @@ grep_pages() {
       "$BFFF" grep "$dir" --queries "$w/g$lim" --limit $lim --threads $t > "$w/b.g$lim"
       check "$name: plain grep, page of $lim, $t thread(s)" "$w/r.g$lim" "$w/b.g$lim" "$(count Q "$w/r.g$lim") queries, $(count M "$w/r.g$lim") match rows"
     done
+    # the content index, built for the occasion or saved by an earlier process, changes nothing
+    for how in content-index indexed; do
+      XDG_CACHE_HOME=$w/cache "$BFFF" grep "$dir" --queries "$w/g$lim" --limit $lim --threads 4 --$how > "$w/b.g$lim" 2>> "$w/indexed.log"
+      check "$name: plain grep, page of $lim, --$how" "$w/r.g$lim" "$w/b.g$lim" "$(count Q "$w/r.g$lim") queries, $(count M "$w/r.g$lim") match rows"
+    done
   done
 }
 
@@ -79,6 +84,7 @@ for dir in "$@"; do
   done
   wait
   cat "$w"/{matcher,fuzzy,pages,current,grep_pages}.log | tee -a "$all"
+  [ "$(grep -c 'indexed the contents' "$w/indexed.log")" = 1 ] || echo "FAIL  $name: the content index was not saved once and then used" | tee -a "$all"
   u=$(cat "$w"/b.fz1 "$w"/b.g50 | count U -); [ "$u" -gt 0 ] && echo "FAIL  $name: $u queries reported unsupported by the port" | tee -a "$all"
 done
 if [ -s "$all" ] && ! grep -qv '^PASS' "$all"; then echo "ALL IDENTICAL"; else echo "DIFFERENCES FOUND"; exit 1; fi

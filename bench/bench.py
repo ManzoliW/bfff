@@ -9,7 +9,8 @@ the programs (fff bfff, bfff fff, ...), each round is a new pair of processes, a
 time is the median of all rounds. For N threads both programs get N cores (taskset) and N
 workers (RAYON_NUM_THREADS, BLOOD_THREADS): fff's grep ignores its thread option.
 
-Before timing, every query's complete output is compared between the two programs.
+Before timing, every query's complete output is compared between the two programs. Runs with content
+indexes are only timed: bench/verify.sh compares bfff's output with an index to fff's without one.
 
 Environment: ROUNDS (10), ITERS (15), THREADS ("1 4"), CPUS (cores in the order to use them),
 MATCHES (1: also time grep with all matches), BENCH_JSON (where the raw data goes).
@@ -78,8 +79,14 @@ def workload(corpus, directory, threads, w, tools=None):
     r.update(queries=queries, threads=threads, output_sha256=hashlib.sha256(outs[FFF]).hexdigest())
     return r
 
+def index_ms(tool, directory, threads, extra):
+    """The time that the program itself measured, from its line "index_ns<TAB>N..." on stderr."""
+    found = re.findall(r"(?m)^index_ns\t(\d+)", run(tool, ["index", directory] + extra, threads).stderr)
+    if len(found) != 1: sys.exit(f"no time from {tool} index {' '.join(extra)}")
+    return int(found[0]) / 1e6
+
 def index_build(directory, threads, fff_args=[]):
-    one = lambda t: [int(run(t, ["index", directory] + (fff_args if t == FFF else []), threads).stderr.strip().split("\n")[-1].split("\t")[1]) / 1e6]
+    one = lambda t: [index_ms(t, directory, threads, fff_args if t == FFF else [])]
     return dict(summary(*alternate(max(ROUNDS, 11), one)), threads=threads)
 
 def one_shot(directory, threads, args):
@@ -108,13 +115,26 @@ def first_line(*cmd):
     except OSError: return "?"
 
 def product_mode(corpus, directory, threads):
-    """fff as its plugin and MCP server run it, with the content index on."""
-    words = [ABSENT, "registerSingleton" if corpus == "vscode" else "netif_carrier_off", "Controller"]
+    """Both with their content index: fff as its plugin and MCP server run it."""
+    word = "registerSingleton" if corpus == "vscode" else "netif_carrier_off"
+    # a word that is nowhere, a rare one, the same with two letters swapped, and common ones
+    words = [ABSENT, word, word[:3] + word[4] + word[3] + word[5:], "TODO", "Controller"]
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f: f.write("\n".join(words) + "\n")
-    more = lambda t: ["--product"] if t == FFF else []
+    more = lambda t: ["--product"] if t == FFF else ["--content-index"]
     r = summary(*alternate(ROUNDS, lambda t: times(t, "grep", directory, f.name, threads, more(t))))
-    one = lambda t: [int(run(t, ["index", directory] + more(t), threads).stderr.strip().split("\n")[-1].split("\t")[1]) / 1e6]
-    r.update(queries=words, threads=threads, index=summary(*alternate(5, one)))
+    one = lambda t: [index_ms(t, directory, threads, more(t))]
+    r.update(queries=words, threads=threads, index=summary(*alternate(max(ROUNDS, 5), one)))
+    r["peak_mb"] = {n: st.median(peak_mb(t, ["grep", directory, "--queries", f.name, "--threads", str(threads)] + more(t), threads) for _ in range(5)) for n, t in (("fff", FFF), ("bfff", BFFF))}
+    # and a whole command that finds the index an earlier one saved, against the same without an index
+    def command(extra):
+        t0 = time.perf_counter(); run(BFFF, ["grep", directory, ABSENT] + extra, threads, ok=(0, 1)); return (time.perf_counter() - t0) * 1e3
+    with tempfile.TemporaryDirectory() as cache:
+        os.environ["XDG_CACHE_HOME"] = cache
+        r["first_command"] = command(["--indexed"])
+        pairs = [(command([]), command(["--indexed"])) for _ in range(max(ROUNDS, 11))]
+        r["commands"] = {"plain": st.median(p[0] for p in pairs), "indexed": st.median(p[1] for p in pairs)}
+        r["saved_mb"] = sum(os.path.getsize(os.path.join(d, x)) for d, _, xs in os.walk(cache) for x in xs) / 1e6
+        del os.environ["XDG_CACHE_HOME"]
     os.unlink(f.name)
     return r
 
@@ -155,9 +175,12 @@ for spec in sys.argv[1:]:
         for r in d[w[0]]:
             for q, (a, b, x) in zip(r["queries"], r["per_query"]): print(f"| {w[1]} | `{q or ' '}` | {r['threads']} | {ms(a)} | {ms(b)} | {x:.2f}x |")
     p = d["product"] = product_mode(corpus, directory, THREADS[-1])
-    print(f"\n### Against fff with its content index\n\nfff's Neovim plugin and MCP server build a bigram index of all file contents at startup, which bfff does not have. "
-          f"Time until ready ({p['threads']} threads): fff {ms(p['index']['fff'])}, bfff {ms(p['index']['bfff'])}. First page of 50:\n\n| query | fff | bfff | speed |\n|---|---:|---:|---:|")
+    print(f"\n### Both with a content index\n\nfff's Neovim plugin and MCP server index all file contents at startup; bfff does so with `--content-index`. "
+          f"Time until ready ({p['threads']} threads): fff {ms(p['index']['fff'])}, bfff {ms(p['index']['bfff'])} (**{p['index']['ratio']:.2f}x**). "
+          f"Peak memory: fff {p['peak_mb']['fff']:.0f} MB, bfff {p['peak_mb']['bfff']:.0f} MB. First page of 50:\n\n| query | fff | bfff | speed |\n|---|---:|---:|---:|")
     for q, (a, b, x) in zip(p["queries"], p["per_query"]): print(f"| `{q}` | {ms(a)} | {ms(b)} | {x:.2f}x |")
+    c = p["commands"]
+    print(f"\nA whole `bfff grep` command for a word that is nowhere: {ms(c['plain'])} without an index, {ms(c['indexed'])} with one that an earlier command saved (`--indexed`, {p['saved_mb']:.1f} MB; the command that saved it took {ms(p['first_command'])}).")
     print(flush=True)
 data["binary_mb"] = {"fff": stripped_mb(FFF), "bfff": stripped_mb(BFFF)}
 print(f"Binary size, stripped: bfff {data['binary_mb']['bfff']:.2f} MB; the reference harness {data['binary_mb']['fff']:.1f} MB, "
