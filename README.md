@@ -1,77 +1,67 @@
-# bfff — fff, rewritten in Blood
+<a href="./assets/logo.png"><img alt="bfff" src="./assets/logo.png" width="300"></a>
 
-A port of the core of [fff](https://github.com/dmtrKovalenko/fff) (the fuzzy file finder and
-grep toolkit) to [Blood](https://github.com/anomalyco/blood) 0.0.25: the file index, the
-typo-tolerant fuzzy file search (including the frizbee matcher fff depends on) and plain-text
-grep, with a benchmark against the original.
+<p>
+  <i>The search core of <a href="https://github.com/dmtrKovalenko/fff">fff</a>, rewritten in <a href="https://github.com/anomalyco/blood">Blood</a> and checked against the original.</i>
+</p>
 
-- Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
-- About 3,150 lines of Blood plus 200 lines of tests. No `unsafe`. One dependency: Blood's
-  own `walk` package for `.gitignore`-aware directory walking (it is granted the `Fs` and
-  `Env` capabilities and FFI; the port itself calls no foreign code).
-- On the two test repositories its output is **byte-identical** to fff's for every check in
-  `bench/verify.sh` (index, matcher scores, ranked search results, grep matches).
-- Speed: per-workload totals are between **0.84x and 1.10x** of fff's time. Fuzzy search is
-  7–16% faster than fff, grep is between 8% faster and 10% slower, and the index
-  builds in 0.56x–0.74x of fff's time (table below).
+Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 3,150 lines of Blood, no `unsafe`, and one dependency: Blood's own `walk` package.
 
-This is a port of the search engine, not of the whole product. What is left out is listed
-under [Scope](#scope); read that before relying on it.
+On the two test repositories its output is **byte-identical** to fff's for every check in [`bench/verify.sh`](./bench/verify.sh), and each benchmark workload takes between **0.84x and 1.10x** of fff's time.
 
-## Scope
+This is a port of the search engine, not of the whole product: there is no file watcher, frecency, regex grep, MCP server or editor plugin. Read [what is ported](#what-is-ported) before relying on it.
 
-| Area | Ported | Not ported |
-|---|---|---|
-| Index | Directory walk with fff's rules (dotfiles only inside a git repo, `.gitignore`/`.ignore`, pruned dependency dirs outside a repo), binary detection by extension, fff's index order | File watcher and incremental updates, index snapshots/layers, symlink following |
-| Query syntax | Fuzzy text and multi-part text, `*.ext`, `dir/`, `/dir/`, `!negation`, `type:`, `status:` (parsed), location suffixes (`file:12`, `file(3,4)`), backslash escapes | Glob constraints (`**/*.rs`, `{a,b}`): rejected with an error |
-| Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (64 x u8 lanes and 32 x u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
-| Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
-| Grep | Plain-text mode: smart case, rare-byte-pair SIMD scan, one match per line with every highlight range, 512-byte display cut, 200 matches per file, page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, bigram content index, time budget/abort |
-| Other | Parallel search on `std.tasks` workers | Directory search, mixed search, C/Node/Python/Lua bindings, MCP server, Neovim plugin, Windows and macOS specifics |
+---
 
-Known deviations inside the ported area:
+Pick what you are interested in:
 
-- `status:` filters behave as if there were no repository (only `status:clean` matches).
-- Smart case for grep looks at ASCII uppercase only. A pattern that mixes a non-ASCII
-  uppercase letter with ASCII letters is searched case-insensitively here and
-  case-sensitively by fff.
-- The query tokenizer splits on ASCII whitespace only, and `!text` treats any non-ASCII byte
-  as alphanumeric.
-- frizbee's scores depend on the SIMD lane count of the backend it selects at run time (its
-  own parity tests compare each backend with a lane-matched scalar model). This port
-  reproduces the AVX-512 backends on every CPU. On a machine where fff selects AVX2, SSE or
-  NEON, fff's scores can differ slightly from this port's for matches with long gaps.
-- Verification covered ASCII queries on two plain (non-git) directories. Inside a git
-  repository the index matches fff's (checked on fff's own checkout), but fff's ranking then
-  also uses git status and recency, which this port does not have.
-
-## Layout
-
-| File | What it ports |
-|---|---|
-| `frizbee.blood` | neo_frizbee: prefilter, the three Smith-Waterman kernels, greedy fallback |
-| `index.blood` | `file_picker.rs` scan, `walk/`, `ignore.rs`: the path arena and file metadata |
-| `query.blood` | `fff-query-parser`: tokens, constraints, location suffixes |
-| `search.blood` | `score.rs`, `index/constraints.rs`, `path_utils.rs`: matching rounds, scoring, top-k |
-| `grep.blood` | `grep/`, `fff-grep`, `simd_string_utils/memmem.rs`: literal search and content cache |
-| `main.blood` | Command line |
-| `bfff_tests.blood` | Unit tests (fff's and frizbee's own expectations where they apply) |
-| `bench/` | Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, results |
-
-## Build and run
+<details id="command-line">
+<summary>
+<h2>Command line</h2>
+</summary>
 
 Needs Blood 0.0.25 (Clang 16+) on Linux x86-64 with AVX2.
 
+### Build
+
 ```sh
+git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
 blood test                      # 12 tests
 blood build -o bfff-bin         # release build
-
-./bfff-bin find  ~/src/vscode "editr service" --limit 5
-./bfff-bin find  ~/src/vscode "*.ts !test chatwidget" --current src/vs/workbench/workbench.common.main.ts
-./bfff-bin grep  ~/src/vscode "registerSingleton(IChat" --limit 10
-./bfff-bin grep  ~/src/vscode "src/ *.ts onDidChange"
 ```
+
+### Find files
+
+```sh
+./bfff-bin find ~/src/vscode "editr service" --limit 5
+./bfff-bin find ~/src/vscode "*.ts !test chatwidget" --current src/vs/workbench/workbench.common.main.ts
+```
+
+Prints `score  match-type  path`. `--current FILE` ranks files near the one you are in higher.
+
+### Search contents
+
+```sh
+./bfff-bin grep ~/src/vscode "registerSingleton(IChat" --limit 10
+./bfff-bin grep ~/src/vscode "src/ *.ts onDidChange"
+```
+
+Prints `path:line:column:text`. Both commands take `--threads N` (default: all cores).
+
+### Constraints
+
+Put these next to the search text to narrow it:
+
+| Constraint | Meaning |
+|---|---|
+| `*.ts` | Only files with this extension |
+| `src/`, `/src/` | Only files under a directory with this name, at any depth |
+| `!test`, `!test/`, `!*.ts` | Leave out paths that contain the text, or that match the constraint |
+| `file:12`, `file(3,4)` | `find` only: the location after a file name is ignored |
+
+Other globs, such as `**/*.rs` and `{a,b}`, are rejected with an error. `type:` and `status:` are parsed but do not filter usefully yet, see [what is ported](#what-is-ported).
+
+### Profile-guided build
 
 Optional profile-guided build (needs Clang's profiling runtime, `libclang_rt.profile`, and
 `llvm-profdata`):
@@ -83,36 +73,12 @@ llvm-profdata merge -o /tmp/pgo/merged.profdata /tmp/pgo/*.profraw
 blood build --pgo use=/tmp/pgo/merged.profdata -o bfff-bin
 ```
 
-`find` prints `score  match-type  path`; `grep` prints `path:line:column:text`. Both take
-`--threads N` (default: all cores).
+</details>
 
-## Verification
-
-`bench/verify.sh` runs both implementations over the same inputs and compares their complete
-output byte for byte. The reference is `bench/fffref`, a small Rust program that calls the real
-`fff-search` and `neo_frizbee` crates and prints results in the same line format as
-`bfff fuzzy|grep --queries`.
-
-Result of the last run (`bench/results/verify.txt`), on VS Code (21,110 files) and the Linux
-kernel (97,787 files), both as plain directories:
-
-| Check | VS Code | Linux |
-|---|---|---|
-| Index: paths, sizes, mtimes, binary flags, order | identical | identical |
-| Matcher alone vs neo_frizbee: score, end column, exact flag for every path | 300 needles, identical | 300 needles, identical |
-| Fuzzy search, top 50 with all score components, 1 and 2 threads | 3,000 queries, 110,302 rows, identical | 3,000 queries, 107,034 rows, identical |
-| Fuzzy search with a current file, top 20 | 752 queries, identical | 752 queries, identical |
-| Grep: file, line, column, byte offset, highlight ranges, line text; 1 and 2 threads | 500 queries, 18,740 matches, identical | 500 queries, 22,145 matches, identical |
-| Grep with page limits 1 and 1000 | identical | identical |
-
-Queries are generated from each repository's own paths and file contents (substrings,
-subsequences, typos, case changes, multi-part queries, extension/path/negation constraints,
-location suffixes). Queries fff parses as globs are excluded from the grep set.
-
-Two bugs in the port were found this way and fixed (a negated lone path segment was parsed as
-text; the index order ignored fff's indexable-first grouping). The final run is clean.
-
-## Benchmark
+<details id="benchmarks">
+<summary>
+<h2>Benchmarks</h2>
+</summary>
 
 Setup: 2 vCPUs (Intel Xeon 2.3 GHz, AVX-512), Linux 6.18. fff built with rustc 1.101.0,
 `--release`, fat LTO, one codegen unit, system allocator (as in fff-core's own Criterion
@@ -172,7 +138,7 @@ How to read this:
 - **CPU target.** fff picks AVX-512 at run time. `BLOOD_CPU=native blood build` made the
   byte-score kernel 10–20% faster on this machine when measured on the first version of the
   port; it has not been re-measured on this one. The table uses the portable default build.
-- **Profile-guided build.** `blood build --pgo use=...` (steps under "Build and run") was 3–5%
+- **Profile-guided build.** `blood build --pgo use=...` (steps under "Command line") was 3–5%
   faster on most fuzzy queries and 1% slower on the long one in a quick comparison. The table
   does not use it. ThinLTO made the long query slower and is not used either.
 - **Limits of the measurement.** Two cores, one machine, warm caches, medians of in-process
@@ -180,7 +146,50 @@ How to read this:
   noise. fff's frecency, git and watcher features were not running, since they have no
   counterpart here.
 
-## Second pass: what made it faster
+### Run it yourself
+
+```sh
+cargo build --release --manifest-path bench/fffref/Cargo.toml
+bench/bench.py vscode=PATH_TO_VSCODE linux=PATH_TO_LINUX > results.md
+```
+
+</details>
+
+<details id="verification">
+<summary>
+<h2>Verification</h2>
+</summary>
+
+`bench/verify.sh` runs both implementations over the same inputs and compares their complete
+output byte for byte. The reference is `bench/fffref`, a small Rust program that calls the real
+`fff-search` and `neo_frizbee` crates and prints results in the same line format as
+`bfff fuzzy|grep --queries`.
+
+Result of the last run (`bench/results/verify.txt`), on VS Code (21,110 files) and the Linux
+kernel (97,787 files), both as plain directories:
+
+| Check | VS Code | Linux |
+|---|---|---|
+| Index: paths, sizes, mtimes, binary flags, order | identical | identical |
+| Matcher alone vs neo_frizbee: score, end column, exact flag for every path | 300 needles, identical | 300 needles, identical |
+| Fuzzy search, top 50 with all score components, 1 and 2 threads | 3,000 queries, 110,302 rows, identical | 3,000 queries, 107,034 rows, identical |
+| Fuzzy search with a current file, top 20 | 752 queries, identical | 752 queries, identical |
+| Grep: file, line, column, byte offset, highlight ranges, line text; 1 and 2 threads | 500 queries, 18,740 matches, identical | 500 queries, 22,145 matches, identical |
+| Grep with page limits 1 and 1000 | identical | identical |
+
+Queries are generated from each repository's own paths and file contents (substrings,
+subsequences, typos, case changes, multi-part queries, extension/path/negation constraints,
+location suffixes). Queries fff parses as globs are excluded from the grep set.
+
+Two bugs in the port were found this way and fixed (a negated lone path segment was parsed as
+text; the index order ignored fff's indexable-first grouping). The final run is clean.
+
+</details>
+
+<details id="optimizations">
+<summary>
+<h2>What made it faster</h2>
+</summary>
 
 The first version of this port was at 0.93x–1.10x of fff per workload, with index builds of
 58.0 ms and 189.0 ms. Four changes moved it to the numbers above. Output is unchanged: the
@@ -202,7 +211,12 @@ Where the leads came from: four community "awesome-blood" lists were checked for
 material. They are catalogues and contain none; the useful pointer was bfd's parallel walker.
 The rest came from sampling the running binary.
 
-## Notes on the port
+</details>
+
+<details id="port-notes">
+<summary>
+<h2>Notes on the port</h2>
+</summary>
 
 - **Paths live in one byte arena**, padded by 64 bytes, so the matcher can load a full vector
   at any path offset without bounds trouble. fff stores paths in 16-byte chunks and gathers
@@ -219,8 +233,80 @@ The rest came from sampling the running binary.
 - **Grep results share two arenas** (line text, highlight columns) instead of one string and
   one small vector per match.
 
-## Licences
+</details>
 
-This is a derivative of fff and neo_frizbee, both MIT licensed; their licence texts are in
-`LICENSE-fff` and `LICENSE-frizbee` and should stay with the code if you publish it. The
-byte-frequency table in `grep.blood` comes from the memchr crate by way of fff.
+---
+
+## What is bfff and when should you use it?
+
+bfff takes the part of fff that answers a search (the index, the fuzzy matcher, the ranking and plain-text grep) and rebuilds it in Blood. The original is the reference: both programs get the same inputs, and their complete output has to match.
+
+Use [fff](https://github.com/dmtrKovalenko/fff) if you need file search in an editor, an agent or your own application. It has the bindings, the watcher and the features listed as not ported below. Use bfff if you want fff's search in a small Blood program, or a real-world comparison between Blood and Rust.
+
+Blood is early pre-alpha, so expect new compiler releases to break the build.
+
+### What is ported
+
+Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
+
+| Area | Ported | Not ported |
+|---|---|---|
+| Index | Directory walk with fff's rules (dotfiles only inside a git repo, `.gitignore`/`.ignore`, pruned dependency dirs outside a repo), binary detection by extension, fff's index order | File watcher and incremental updates, index snapshots/layers, symlink following |
+| Query syntax | Fuzzy text and multi-part text, `*.ext`, `dir/`, `/dir/`, `!negation`, `type:`, `status:` (parsed), location suffixes (`file:12`, `file(3,4)`), backslash escapes | Glob constraints (`**/*.rs`, `{a,b}`): rejected with an error |
+| Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (64 x u8 lanes and 32 x u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
+| Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
+| Grep | Plain-text mode: smart case, rare-byte-pair SIMD scan, one match per line with every highlight range, 512-byte display cut, 200 matches per file, page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, bigram content index, time budget/abort |
+| Other | Parallel search on `std.tasks` workers | Directory search, mixed search, C/Node/Python/Lua bindings, MCP server, Neovim plugin, Windows and macOS specifics |
+
+Known deviations inside the ported area:
+
+- `type:` filters are parsed but have no effect: every file matches.
+- `status:` filters behave as if there were no repository (only `status:clean` matches).
+- Smart case for grep looks at ASCII uppercase only. A pattern that mixes a non-ASCII
+  uppercase letter with ASCII letters is searched case-insensitively here and
+  case-sensitively by fff.
+- The query tokenizer splits on ASCII whitespace only, and `!text` treats any non-ASCII byte
+  as alphanumeric.
+- frizbee's scores depend on the SIMD lane count of the backend it selects at run time (its
+  own parity tests compare each backend with a lane-matched scalar model). This port
+  reproduces the AVX-512 backends on every CPU. On a machine where fff selects AVX2, SSE or
+  NEON, fff's scores can differ slightly from this port's for matches with long gaps.
+- Verification covered ASCII queries on two plain (non-git) directories. Inside a git
+  repository the index matches fff's (checked on fff's own checkout), but fff's ranking then
+  also uses git status and recency, which this port does not have.
+
+---
+
+## Repository layout
+
+- `frizbee.blood` - neo_frizbee: prefilter, the three Smith-Waterman kernels, greedy fallback.
+- `index.blood` - `file_picker.rs` scan, `walk/`, `ignore.rs`: the path arena and file metadata.
+- `query.blood` - `fff-query-parser`: tokens, constraints, location suffixes.
+- `search.blood` - `score.rs`, `index/constraints.rs`, `path_utils.rs`: matching rounds, scoring, top-k.
+- `grep.blood` - `grep/`, `fff-grep`, `simd_string_utils/memmem.rs`: literal search and content cache.
+- `main.blood` - Command line.
+- `bfff_tests.blood` - Unit tests (fff's and frizbee's own expectations where they apply).
+- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, results.
+- `assets/` - Logo.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Before you open one:
+
+- `blood test` must pass.
+- If you change the index, matcher, ranking or grep, `bench/verify.sh` must still end with `ALL IDENTICAL`.
+- If you claim a speedup, include `bench/bench.py` results from before and after.
+
+## License
+
+bfff is a derivative of [fff](https://github.com/dmtrKovalenko/fff) and [neo_frizbee](https://github.com/saghen/frizbee), both MIT licensed. Their licence texts are in [`LICENSE-fff`](./LICENSE-fff) and [`LICENSE-frizbee`](./LICENSE-frizbee) and must stay with the code. The byte-frequency table in `grep.blood` comes from the memchr crate by way of fff.
+
+## FAQ
+
+### What does bfff stand for?
+
+**B**lood **fff**. For the other three letters, see [fff's own FAQ](https://github.com/dmtrKovalenko/fff#what-does-fff-stand-for).
+
+### Is this an official fff project?
+
+No. It is an independent port.
