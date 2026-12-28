@@ -270,7 +270,7 @@ test "top-k pruning: cases random paths rarely reach" {
 
 priv fn index_with_mtimes(mtimes: [u64]) -> Index {
     let n = mtimes.len()
-    Index { root: "", git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), longest: 65535, skipped: 0 }
+    Index { root: "", git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), stamp: [], changed: [], longest: 65535, skipped: 0 }
 }
 
 test "the kept hits are the best ones, in any order of arrival" (seed: u64) {
@@ -643,5 +643,113 @@ test "very many words: the same page as the whole ranking" {
         assert all.hits.len() == 300
         assert page.hits.len() == 20
         for i in 0..20 { assert page.hits[i].file == all.hits[i].file && page.hits[i].total == all.hits[i].total }
+    }
+}
+
+test "content index: rules out exactly the files without all of the pattern's groups" {
+    let rng = std.rand.seeded(5)
+    let kinds: [bool; 256] = [false; 256]
+    for round in 0..12 {
+        // few letters make common groups, many make rare ones; some files hold no letters at all
+        let builder = BlockBuilder.new()
+        let letters = [3u64, 12, 60, 250][round % 4]
+        let sparse = round % 3 == 0
+        let texts: Vec<Vec<u8>> = []
+        let unknown: [u64; 16] = [0; 16]
+        let known: u64 = 0
+        let count = [1u64, 63, 64, 65, 700, 1024][round % 6]
+        for at in 0..count {
+            let text: Vec<u8> = []
+            let size = if sparse && rng.below(40) != 0 { 0 } else { rng.below(300) }
+            for i in 0..size {
+                let k = rng.below(letters + 1)
+                text.push(if k == 0 { '\n' } else { (k + 5 + (if letters < 100 { 59 } else { 0 })).to_u8() })
+            }
+            if size > 0 && rng.below(50) == 0 {
+                unknown[at >> 6] = unknown[at >> 6] | (1 << (at & 63))
+            } else if size > 0 {
+                let low = text.clone()
+                lower_all(mut low)
+                builder.add(at, low)
+                known += 1
+            }
+            texts.push(text)
+            if at % 64 == 63 || at + 1 == count { builder.flush(at >> 6) }
+        }
+        let c = ContentIndex { blocks: [builder.finish(known, unknown)], map: Vec.new_linear(), places: [], place_of: [] }
+        for g in 0..GROUPS { kinds[c.blocks[0][KINDS_AT + g].to_u64()] = true }
+        for q in 0..60 {
+            let from = texts[rng.below(count)]
+            let pattern: Vec<u8> = []
+            if from.len() > 0 {
+                let a = rng.below(from.len())
+                for i in a..std.num.min(from.len(), a + 1 + rng.below(if rng.below(4) == 0 { 60 } else { 8 })) {
+                    if from[i] == '\n' { break }
+                    pattern.push(if rng.below(3) == 0 { lower(from[i]) } else { from[i] })
+                }
+            }
+            if rng.below(5) == 0 { pattern.push('~') }
+            let may = c.candidates(pattern)
+            let groups: Vec<u64> = []
+            for i in 2..pattern.len() { groups.push(group_of(lower(pattern[i - 2]).to_u32() | (lower(pattern[i - 1]).to_u32() << 8) | (lower(pattern[i]).to_u32() << 16))) }
+            if groups.len() == 0 {
+                assert may.len() == 0
+                continue
+            }
+            // which files have each group, found the slow way
+            let all: Vec<bool> = Vec.filled(count, true)
+            for k in 0..groups.len() {
+                let has: Vec<bool> = []
+                let n: u64 = 0
+                for at in 0..count {
+                    let t = texts[at]
+                    let found = false
+                    if (unknown[at >> 6] >> (at & 63)) & 1 == 0 {
+                        for i in 2..t.len() {
+                            if t[i] == '\n' || t[i - 1] == '\n' || t[i - 2] == '\n' { continue }
+                            if group_of(lower(t[i - 2]).to_u32() | (lower(t[i - 1]).to_u32() << 8) | (lower(t[i]).to_u32() << 16)) == groups[k] { found = true }
+                        }
+                    }
+                    if found { n += 1 }
+                    has.push(found)
+                }
+                if n > 0 && n * 10 >= known * 9 { continue }
+                for at in 0..count { all[at] = all[at] && has[at] }
+            }
+            for at in 0..count {
+                let open = (unknown[at >> 6] >> (at & 63)) & 1 != 0
+                assert ((may[at >> 6] >> (at & 63)) & 1 != 0) == (open || all[at])
+            }
+        }
+        ContentIndex.close(move c)
+    }
+    // every way to store a group was tried
+    assert kinds[0] && kinds[1] && kinds[BITMAP] && kinds[COMMON]
+}
+
+test "content index: long gaps and the limit between gap lists and bitmaps" {
+    for n in [1u64, 2, 126, 127, 128, 129] {
+        let builder = BlockBuilder.new()
+        let at_of: Vec<u64> = []
+        // spread to the ends of the block, which takes gaps of more than 255 for the first two
+        for i in 0..n { at_of.push(if n == 1 { 1023 } else { i * 1023 / (n - 1) }) }
+        let k: u64 = 0
+        for at in 0..1024 {
+            if k < n && at_of[k] == at {
+                builder.add(at, "xyz")
+                k += 1
+            } else {
+                builder.add(at, "abc")
+            }
+            if at % 64 == 63 { builder.flush(at >> 6) }
+        }
+        let c = ContentIndex { blocks: [builder.finish(1024, [0; 16])], map: Vec.new_linear(), places: [], place_of: [] }
+        let may = c.candidates("XYZ")
+        let found: Vec<u64> = []
+        for at in 0..1024 {
+            if (may[at >> 6] >> (at & 63)) & 1 != 0 { found.push(at) }
+        }
+        assert std.slice.eq(found, at_of)
+        ContentIndex.close(move c)
     }
 }

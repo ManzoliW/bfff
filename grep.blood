@@ -3,8 +3,8 @@ namespace bfff
 // Plain-text content search: port of crates/fff-core/src/grep (grep.rs, prefilter.rs,
 // sink.rs), the line engine of crates/fff-grep and simd_string_utils/memmem.rs, for
 // `GrepMode::PlainText` with smart case. Regex and fuzzy grep modes, multi-line (`\n`)
-// patterns, context lines, definition classification and the bigram content index are
-// not ported.
+// patterns, context lines and definition classification are not ported. For the content index
+// see content.blood.
 
 pub const MAX_LINE_DISPLAY_LEN: u64 = 512
 /// Larger files are never searched (fff's default `max_file_size`).
@@ -97,6 +97,8 @@ pub linear struct ContentCache {
     priv bytes: u64
     priv max_files: u64
     priv max_bytes: u64
+    /// Rules out files that cannot match.
+    priv content: Vec<ContentIndex>
 }
 
 pub const MMAP_THRESHOLD: u64 = 4096
@@ -148,6 +150,27 @@ priv fn Reader.map(mut r: Reader, ix: Index, file: u32) -> std.ReadMap needs { s
     }
 }
 
+/// Reads an indexed file into `contents`, unless it cannot be read or became shorter.
+pub fn Reader.read(mut r: Reader, ix: Index, file: u32) -> bool needs { std.sys.Fs } {
+    let opened = try r.open(ix, file)
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    r.data.clear()
+    let got = try std.sys.Fs.read_at(fd, 0, ix.size[file.to_u64()], mut r.data)
+    std.sys.Fs.close_quiet(move fd)
+    got.is_ok() && r.data.len() == ix.size[file.to_u64()]
+}
+
+pub fn Reader.contents(r: Reader) -> [u8] { r.data.view_of() }
+
+/// Lower-cases the ASCII letters of `contents`.
+pub fn Reader.fold(mut r: Reader) {
+    let n = r.data.len()
+    lower_all(mut r.data.slice_mut(0, n))
+}
+
 pub fn ContentCache.new(ix: Index) -> ContentCache {
     let file_count = ix.count()
     let max_files: u64 = if file_count > 50000 { 5000 } else if file_count > 10000 { 10000 } else { 30000 }
@@ -170,7 +193,7 @@ priv fn with_budget(ix: Index, max_files: u64, max_bytes: u64) -> ContentCache {
         let mb = mtime[b.to_u64()]
         if ma != mb { mb.cmp(ma) } else { a.cmp(b) }
     }
-    ContentCache { files, largest, maps: Vec.new_linear(), slot: Vec.filled(n, 0), bytes: 0, max_files, max_bytes }
+    ContentCache { files, largest, maps: Vec.new_linear(), slot: Vec.filled(n, 0), bytes: 0, max_files, max_bytes, content: Vec.new_linear() }
 }
 
 /// Maps `file` if it qualifies and the budget allows; a no-op when it is already cached.
@@ -193,10 +216,15 @@ priv fn ContentCache.install(mut c: ContentCache, ix: Index, file: u32, max_file
 /// A cache that keeps no file, for a process that searches once.
 pub fn ContentCache.none(ix: Index) -> ContentCache { with_budget(ix, 0, 0) }
 
+/// Searches consult `content` from now on. It must have been built from the same `Index` and
+/// replaces none.
+pub fn ContentCache.use_index(mut c: ContentCache, move content: ContentIndex) { c.content.push_linear(move content) }
+
 pub fn ContentCache.cached_files(c: ContentCache) -> u64 { c.maps.len() }
 
 pub fn ContentCache.close(move c: ContentCache) {
-    let ContentCache { maps, .. } = move c
+    let ContentCache { maps, content, .. } = move c
+    std.Vec.drain_with(move content) { move x => ContentIndex.close(move x) }
     std.Vec.drain_with(move maps) { move m =>
         let r = try std.ReadMap.close(move m)
         let _ = r.is_ok()
@@ -539,11 +567,19 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
     res.filtered = count
     let page_limit = std.num.min(o.page_limit, MAX_PAGE_LIMIT)
     let workers = std.num.min(o.threads, std.tasks.Tasks.width())
-    // the page is often full after a few files, which is not worth waking workers for
+    // files that the content index rules out count as searched
+    let may: Vec<u64> = if cache.content.len() > 0 { cache.content[0].candidates(text) } else { [] }
     let start: u64 = 0
     let filled_at = std.u64.MAX
-    let alone = if workers <= 1 { count } else { std.num.min(count, FILES_BEFORE_FORK) }
-    while start < alone && filled_at == std.u64.MAX {
+    // the page is often full after a few files, which is not worth waking workers for
+    let alone = if workers <= 1 { count } else { FILES_BEFORE_FORK }
+    let read: u64 = 0
+    while start < count && read < alone && filled_at == std.u64.MAX {
+        if !possible(may, picked(cache, some, filter, start)) {
+            start += 1
+            continue
+        }
+        read += 1
         let before = res.lines.matches.len()
         cache.install(ix, picked(cache, some, filter, start), o.max_file_size, mut reader)
         search_file(ix, cache, finder, picked(cache, some, filter, start), start.to_u32(), 0, o.max_matches_per_file, mut reader, mut res.lines)
@@ -552,11 +588,17 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         start += 1
     }
     if start < count && filled_at == std.u64.MAX {
+        // from here on, the scan order without the files that are ruled out
+        let rest: Vec<u32> = []
+        for k in start..count {
+            if possible(may, picked(cache, some, filter, k)) { rest.push(k.to_u32()) }
+        }
+        let total = rest.len()
         // Workers claim runs of files in scan order and always finish what they claimed, so the
         // searched files are a prefix of the list. Once they hold enough matches to fill the
         // page, nobody claims more. (fff searches growing batches and waits after each one; the
         // page is the same.)
-        let next = std.sync.Atomic.new(start)
+        let next = std.sync.Atomic.new(0u64)
         let found = std.sync.Atomic.new(res.lines.matches.len())
         let parts: Vec<GrepLines> = std.tasks.run_workers(workers) { w =>
             let local = Reader.new(ix)
@@ -564,20 +606,21 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
             let run: u64 = 1
             while found.load(std.sync.Ordering.Relaxed) < page_limit {
                 let at = next.fetch_add(run, std.sync.Ordering.Relaxed)
-                if at >= count { break }
+                if at >= total { break }
                 let before = out.matches.len()
-                for k in at..std.num.min(at + run, count) {
-                    search_file(ix, cache, finder, picked(cache, some, filter, k), k.to_u32(), w.to_u32(), o.max_matches_per_file, mut local, mut out)
+                for i in at..std.num.min(at + run, total) {
+                    let k = rest[i].to_u64()
+                    search_file(ix, cache, finder, picked(cache, some, filter, k), rest[i], w.to_u32(), o.max_matches_per_file, mut local, mut out)
                 }
                 if out.matches.len() > before { let _ = found.fetch_add(out.matches.len() - before, std.sync.Ordering.Relaxed) }
                 // short runs while the page may still fill, and at the end, so that nobody waits
-                let left = count - std.num.min(at + run, count)
-                run = std.num.clamp(std.num.min(at - start, left) / (workers * 8), 1, 16)
+                let left = total - std.num.min(at + run, total)
+                run = std.num.clamp(std.num.min(at, left) / (workers * 8), 1, 16)
             }
             out
         }
         // the searched files join the content cache for later searches
-        for k in start..std.num.min(next.load(std.sync.Ordering.Relaxed), count) { cache.install(ix, picked(cache, some, filter, k), o.max_file_size, mut reader) }
+        for i in 0..std.num.min(next.load(std.sync.Ordering.Relaxed), total) { cache.install(ix, picked(cache, some, filter, rest[i].to_u64()), o.max_file_size, mut reader) }
         for i in 0..parts.len() { res.lines.unreadable += parts[i].unreadable }
         // each worker's matches are in scan order: merge them file by file until the page is full
         let taken: Vec<u64> = Vec.filled(parts.len(), 0)
@@ -602,6 +645,10 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
     res.searched = if filled_at == std.u64.MAX { count } else { filled_at + 1 }
     res
 }
+
+/// Whether `file` is among the candidates `may`; without any, all files are.
+@inline(always)
+priv fn possible(may: [u64], file: u32) -> bool { may.len() == 0 || (may[(file >> 6).to_u64()] >> (file & 63).to_u64()) & 1 != 0 }
 
 @inline(always)
 priv fn picked(cache: ContentCache, some: [u32], filter: bool, k: u64) -> u32 { if filter { some[k] } else { cache.files[k] } }
