@@ -15,8 +15,11 @@ pub struct Index {
     pub size: Vec<u64>
     pub mtime: Vec<u64>
     pub binary: Vec<bool>
-    /// File ids by modification time, newest first (ties in index order): grep's scan order.
-    pub by_mtime: Vec<u32>
+    /// The files grep searches, in its order: not binary, not empty, most recently modified
+    /// first (ties in index order).
+    pub text_files: Vec<u32>
+    /// Size of the largest of them.
+    pub largest_text: u64
 }
 
 /// Extensions fff treats as binary without opening the file (`is_binary_extension_str`).
@@ -48,6 +51,12 @@ pub const MAX_INDEXABLE_FILE_SIZE: u64 = 2097152
 pub const MAX_FILE_SIZE: u64 = 10485760
 
 pub fn Index.count(ix: Index) -> u64 { ix.start.len() }
+
+/// A file's path relative to the root.
+pub fn Index.path(ix: Index, file: u32) -> [u8] {
+    let at = ix.start[file.to_u64()].to_u64()
+    ix.arena[at..at + ix.len[file.to_u64()].to_u64()]
+}
 
 /// `Path::extension` semantics: the text after the last dot of the file name, unless that
 /// dot is the first byte.
@@ -268,7 +277,8 @@ pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.tasks.Tasks } fai
         size: Vec.with_capacity(n),
         mtime: Vec.with_capacity(n),
         binary: Vec.with_capacity(n),
-        by_mtime: Vec.with_capacity(n),
+        text_files: Vec.with_capacity(n),
+        largest_text: 0,
     }
     // fff keeps indexable files first (text, non-empty, at most MAX_INDEXABLE_FILE_SIZE),
     // then the rest, each group in sorted order
@@ -289,9 +299,13 @@ pub fn Index.build(root: str) -> Index needs { std.sys.Fs, std.tasks.Tasks } fai
         }
     }
     for i in 0..ARENA_PAD { ix.arena.push(0) }
-    for i in 0..n { ix.by_mtime.push(i.to_u32()) }
+    for i in 0..n {
+        if ix.binary[i] || ix.size[i] == 0 { continue }
+        ix.text_files.push(i.to_u32())
+        ix.largest_text = std.num.max(ix.largest_text, ix.size[i])
+    }
     let mt: [u64] = ix.mtime
-    ix.by_mtime.sort_unstable_by { a, b =>
+    ix.text_files.sort_unstable_by { a, b =>
         let ma = mt[a.to_u64()]
         let mb = mt[b.to_u64()]
         if ma != mb { mb.cmp(ma) } else { a.cmp(b) }

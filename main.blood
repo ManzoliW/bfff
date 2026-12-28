@@ -174,9 +174,9 @@ priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
 priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let ix = Index.build(f.dir)?
     let q = Query.parse(f.query, true)
-    let buf = std.bytes.Bytes.with_capacity(1 << 16)
+    let reader = Reader.new(ix)
     let cache = ContentCache.new(ix.count())
-    let r = grep(ix, mut cache, q, GrepOptions { page_limit: f.limit, threads: thread_count(f) }, mut buf)
+    let r = grep(ix, mut cache, q, GrepOptions { page_limit: f.limit, threads: thread_count(f) }, mut reader)
     ContentCache.close(move cache)
     if r.unsupported.len() > 0 {
         std.sys.Stdio.eprintln("bfff: ${r.unsupported}")
@@ -263,7 +263,7 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.
     let ix = Index.build(f.dir)?
     let text = std.sys.Fs.read_text(f.queries)?
     let out = std.bytes.Bytes.new()
-    let buf = std.bytes.Bytes.with_capacity(1 << 16)
+    let reader = Reader.new(ix)
     let cache = ContentCache.new(ix.count())
     let threads = thread_count(f)
     let lines = text.lines()
@@ -271,7 +271,7 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.
         let line = lines[li]
         let q = Query.parse(line, true)
         let o = GrepOptions { page_limit: f.limit, threads }
-        let r = grep(ix, mut cache, q, o, mut buf)
+        let r = grep(ix, mut cache, q, o, mut reader)
         if r.unsupported.len() > 0 {
             out.push_str("U\t$line\t${r.unsupported}\n")
             continue
@@ -280,13 +280,13 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.
         let min: u64 = 0
         if f.iters > 0 {
             for w in 0..2 {
-                let warm = grep(ix, mut cache, q, o, mut buf)
+                let warm = grep(ix, mut cache, q, o, mut reader)
                 warm.searched.black_box()
             }
             let times: Vec<u64> = Vec.with_capacity(f.iters)
             for it in 0..f.iters {
                 let t0 = std.perf.now_ns()
-                let timed = grep(ix, mut cache, q, o, mut buf)
+                let timed = grep(ix, mut cache, q, o, mut reader)
                 timed.searched.black_box()
                 times.push(std.perf.now_ns() - t0)
             }

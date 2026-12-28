@@ -270,7 +270,7 @@ test "top-k pruning: cases random paths rarely reach" {
 
 priv fn index_with_mtimes(mtimes: [u64]) -> Index {
     let n = mtimes.len()
-    Index { root: "", root_os: std.path.OsPath.from_str(""), git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), by_mtime: [] }
+    Index { root: "", root_os: std.path.OsPath.from_str(""), git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), text_files: [], largest_text: 0 }
 }
 
 test "the kept hits are the best ones, in any order of arrival" (seed: u64) {
@@ -480,10 +480,45 @@ test "literal finder: exact and ASCII case-insensitive" {
     assert sym.find("xxA@Bxx-------------------------------------------------------------------", 0, 74) == 74
 }
 
+test "literal finder: the first occurrence, on generated text" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // few distinct bytes, among them pairs that differ only in the case bit without being letters
+    let bytes: [u8] = "aAbBcC@`[{\n-x"
+    for round in 0..3000 {
+        let alphabet = 2 + rng.below(bytes.len() - 1)
+        let hay: Vec<u8> = []
+        for i in 0..rng.below(200) { hay.push(bytes[rng.below(alphabet)]) }
+        let needle: Vec<u8> = []
+        let n = 1 + rng.below(if rng.below(4) == 0 { 45 } else { 5 })
+        if hay.len() >= n && rng.below(3) != 0 {
+            let at = rng.below(hay.len() - n + 1)
+            for i in 0..n { needle.push(hay[at + i]) }
+        } else {
+            for i in 0..n { needle.push(bytes[rng.below(alphabet)]) }
+        }
+        let fold = rng.below(2) == 0
+        let from = rng.below(hay.len() + 1)
+        let to = from + rng.below(hay.len() - from + 1)
+        let expect = to
+        let at = from
+        while at + n <= to && expect == to {
+            let same = true
+            for i in 0..n {
+                let x = hay[at + i]
+                let y = needle[i]
+                if (if fold { lower(x) } else { x }) != (if fold { lower(y) } else { y }) { same = false }
+            }
+            if same { expect = at }
+            at += 1
+        }
+        assert Finder.new(needle, fold).find(hay, from, to) == expect
+    }
+}
+
 test "grep line engine: one match per line, 1-based lines, column of the first hit" {
     let src = "alpha\nbeta needle and needle\n\r\ngamma\nlast needle"
     let out = GrepLines.new()
-    let n = search_buffer(Finder.new("needle", true), src, src.len(), 0, 7, 0, 0, mut out)
+    let n = search_buffer(Finder.new("needle", true), src, src.len(), 11, 0, 7, 0, 0, mut out)
     assert n == 2 && out.matches.len() == 2
     let a = out.matches[0]
     assert a.line == 2 && a.col == 5 && a.byte_offset == 6 && a.file == 7
@@ -492,10 +527,10 @@ test "grep line engine: one match per line, 1-based lines, column of the first h
     let b = out.matches[1]
     assert b.line == 5 && b.col == 5 && b.byte_offset == 37 && std.slice.eq(out.line(b), "last needle")
     let capped = GrepLines.new()
-    assert search_buffer(Finder.new("needle", true), src, src.len(), 1, 7, 0, 0, mut capped) == 1
+    assert search_buffer(Finder.new("needle", true), src, src.len(), 11, 1, 7, 0, 0, mut capped) == 1
     // overlapping occurrences are all reported, like fff's `for_each_occurrence`
     let over = GrepLines.new()
-    assert search_buffer(Finder.new("aa", true), "xaaax", 5, 0, 0, 0, 0, mut over) == 1
+    assert search_buffer(Finder.new("aa", true), "xaaax", 5, 1, 0, 0, 0, 0, mut over) == 1
     assert over.matches[0].span_count == 2 && over.span_start(over.matches[0], 1) == 2
 }
 
