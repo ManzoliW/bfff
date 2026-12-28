@@ -1,0 +1,50 @@
+grep vscode 1thr FFF_BENCH_absent (0 lines) rg 286.32 | bfff 199.27 | bfff --indexed 83.93
+grep vscode 1thr registerSingleton (1381 lines) rg 299.00 | bfff 208.71 | bfff --indexed 103.67
+grep vscode 1thr TODO (1678 lines) rg 311.16 | bfff 205.86 | bfff --indexed 101.63
+grep vscode 1thr controller (13447 lines) rg 349.02 | bfff 214.22 | bfff --indexed 119.37
+list vscode 1thr rg --files 88.39 | bfff index 85.95
+grep vscode 4thr FFF_BENCH_absent (0 lines) rg 87.51 | bfff 65.02 | bfff --indexed 32.31
+grep vscode 4thr registerSingleton (1381 lines) rg 85.97 | bfff 62.47 | bfff --indexed 34.54
+grep vscode 4thr TODO (1678 lines) rg 86.10 | bfff 65.29 | bfff --indexed 34.21
+grep vscode 4thr controller (13447 lines) rg 97.28 | bfff 69.05 | bfff --indexed 42.84
+list vscode 4thr rg --files 31.27 | bfff index 28.28
+match vscode 1thr mo fzf 6.29 | bfff page of 50 0.68 | bfff all 8.28
+match vscode 4thr mo fzf 2.14 | bfff page of 50 0.36 | bfff all 5.28
+command vscode 4thr mo rg --files | fzf 37.05 | bfff find 14.34
+match vscode 1thr controller fzf 6.40 | bfff page of 50 1.21 | bfff all 11.86
+match vscode 4thr controller fzf 2.17 | bfff page of 50 0.48 | bfff all 5.45
+command vscode 4thr controller rg --files | fzf 36.92 | bfff find 13.29
+match vscode 1thr contrller fzf 6.69 | bfff page of 50 1.42 | bfff all 11.56
+match vscode 4thr contrller fzf 2.29 | bfff page of 50 0.61 | bfff all 5.63
+command vscode 4thr contrller rg --files | fzf 37.23 | bfff find 13.06
+match vscode 1thr editorservice fzf 1.91 | bfff page of 50 5.87 | bfff all 11.57
+match vscode 4thr editorservice fzf 0.66 | bfff page of 50 2.71 | bfff all 5.14
+command vscode 4thr editorservice rg --files | fzf 37.61 | bfff find 15.42
+match vscode 1thr src/vs/workbench fzf 15.05 | bfff page of 50 1.51 | bfff all 9.80
+match vscode 4thr src/vs/workbench fzf 4.67 | bfff page of 50 0.61 | bfff all 5.22
+command vscode 4thr src/vs/workbench rg --files | fzf 37.00 | bfff find 19.58
+grep linux 1thr FFF_BENCH_absent (0 lines) rg 992.44 | bfff 741.90 | bfff --indexed 262.95
+grep linux 1thr netif_carrier_off (711 lines) rg 1080.26 | bfff 777.82 | bfff --indexed 280.41
+grep linux 1thr TODO (6405 lines) rg 1019.67 | bfff 776.11 | bfff --indexed 303.40
+grep linux 1thr controller (90950 lines) rg 1209.55 | bfff 858.81 | bfff --indexed 477.38
+list linux 1thr rg --files 164.70 | bfff index 270.84
+grep linux 4thr FFF_BENCH_absent (0 lines) rg 313.82 | bfff 254.57 | bfff --indexed 100.02
+grep linux 4thr netif_carrier_off (711 lines) rg 318.55 | bfff 231.82 | bfff --indexed 96.51
+grep linux 4thr TODO (6405 lines) rg 296.56 | bfff 235.94 | bfff --indexed 96.93
+grep linux 4thr controller (90950 lines) rg 390.94 | bfff 270.23 | bfff --indexed 166.54
+list linux 4thr rg --files 55.91 | bfff index 90.97
+match linux 1thr mo fzf 15.64 | bfff page of 50 1.67 | bfff all 38.41
+match linux 4thr mo fzf 4.90 | bfff page of 50 0.82 | bfff all 25.43
+command linux 4thr mo rg --files | fzf 66.79 | bfff find 25.41
+match linux 1thr controller fzf 4.39 | bfff page of 50 2.33 | bfff all 5.86
+match linux 4thr controller fzf 1.35 | bfff page of 50 0.99 | bfff all 2.61
+command linux 4thr controller rg --files | fzf 64.98 | bfff find 25.89
+match linux 1thr contrller fzf 5.12 | bfff page of 50 3.25 | bfff all 10.29
+match linux 4thr contrller fzf 1.46 | bfff page of 50 1.33 | bfff all 5.00
+command linux 4thr contrller rg --files | fzf 66.83 | bfff find 25.74
+match linux 1thr makefile fzf 4.14 | bfff page of 50 2.15 | bfff all 6.81
+match linux 4thr makefile fzf 1.29 | bfff page of 50 0.87 | bfff all 3.51
+command linux 4thr makefile rg --files | fzf 60.80 | bfff find 26.74
+match linux 1thr drivers/net fzf 20.05 | bfff page of 50 7.28 | bfff all 28.13
+match linux 4thr drivers/net fzf 5.92 | bfff page of 50 2.39 | bfff all 13.91
+command linux 4thr drivers/net rg --files | fzf 58.80 | bfff find 29.57

@@ -1,0 +1,48 @@
+0.3.1: list vscode 4thr rg --files 38.86 | bfff index 47.02
+0.3.1: command vscode 4thr mo rg --files | fzf 41.88 | bfff find 42.81
+0.3.1: command vscode 4thr controller rg --files | fzf 40.25 | bfff find 41.92
+0.3.1: command vscode 4thr contrller rg --files | fzf 41.37 | bfff find 44.34
+0.3.1: command vscode 4thr editorservice rg --files | fzf 38.38 | bfff find 45.08
+0.3.1: command vscode 4thr src/vs/workbench rg --files | fzf 45.02 | bfff find 43.91
+0.3.1: list linux 4thr rg --files 59.94 | bfff index 123.69
+0.3.1: command linux 4thr mo rg --files | fzf 74.17 | bfff find 119.29
+0.3.1: command linux 4thr controller rg --files | fzf 63.86 | bfff find 111.66
+0.3.1: command linux 4thr contrller rg --files | fzf 63.55 | bfff find 116.06
+0.3.1: command linux 4thr makefile rg --files | fzf 70.39 | bfff find 120.08
+0.3.1: command linux 4thr drivers/net rg --files | fzf 71.10 | bfff find 115.96
+0.3.1: list vscode 1thr rg --files 95.72 | bfff index 103.77
+0.3.1: command vscode 1thr mo rg --files | fzf 114.40 | bfff find 108.44
+0.3.1: command vscode 1thr controller rg --files | fzf 114.86 | bfff find 108.96
+0.3.1: command vscode 1thr contrller rg --files | fzf 109.48 | bfff find 103.44
+0.3.1: command vscode 1thr editorservice rg --files | fzf 102.65 | bfff find 107.22
+0.3.1: command vscode 1thr src/vs/workbench rg --files | fzf 119.35 | bfff find 105.80
+0.3.1: list linux 1thr rg --files 177.21 | bfff index 336.94
+0.3.1: command linux 1thr mo rg --files | fzf 205.81 | bfff find 327.11
+0.3.1: command linux 1thr controller rg --files | fzf 204.17 | bfff find 330.52
+0.3.1: command linux 1thr contrller rg --files | fzf 200.87 | bfff find 336.16
+0.3.1: command linux 1thr makefile rg --files | fzf 192.08 | bfff find 335.11
+0.3.1: command linux 1thr drivers/net rg --files | fzf 228.90 | bfff find 352.75
+0.4.0: list vscode 4thr rg --files 36.17 | bfff index 33.50
+0.4.0: command vscode 4thr mo rg --files | fzf 42.37 | bfff find 15.18
+0.4.0: command vscode 4thr controller rg --files | fzf 43.06 | bfff find 15.03
+0.4.0: command vscode 4thr contrller rg --files | fzf 40.16 | bfff find 14.50
+0.4.0: command vscode 4thr editorservice rg --files | fzf 41.22 | bfff find 17.59
+0.4.0: command vscode 4thr src/vs/workbench rg --files | fzf 44.60 | bfff find 23.76
+0.4.0: list linux 4thr rg --files 62.66 | bfff index 97.94
+0.4.0: command linux 4thr mo rg --files | fzf 69.43 | bfff find 27.90
+0.4.0: command linux 4thr controller rg --files | fzf 65.73 | bfff find 26.50
+0.4.0: command linux 4thr contrller rg --files | fzf 64.99 | bfff find 27.55
+0.4.0: command linux 4thr makefile rg --files | fzf 65.27 | bfff find 29.44
+0.4.0: command linux 4thr drivers/net rg --files | fzf 70.36 | bfff find 33.87
+0.4.0: list vscode 1thr rg --files 101.31 | bfff index 94.45
+0.4.0: command vscode 1thr mo rg --files | fzf 119.36 | bfff find 40.87
+0.4.0: command vscode 1thr controller rg --files | fzf 115.49 | bfff find 41.40
+0.4.0: command vscode 1thr contrller rg --files | fzf 111.18 | bfff find 37.97
+0.4.0: command vscode 1thr editorservice rg --files | fzf 101.03 | bfff find 39.81
+0.4.0: command vscode 1thr src/vs/workbench rg --files | fzf 120.77 | bfff find 58.15
+0.4.0: list linux 1thr rg --files 179.70 | bfff index 293.56
+0.4.0: command linux 1thr mo rg --files | fzf 228.02 | bfff find 78.37
+0.4.0: command linux 1thr controller rg --files | fzf 203.38 | bfff find 71.98
+0.4.0: command linux 1thr contrller rg --files | fzf 194.26 | bfff find 69.75
+0.4.0: command linux 1thr makefile rg --files | fzf 202.57 | bfff find 81.27
+0.4.0: command linux 1thr drivers/net rg --files | fzf 216.17 | bfff find 98.00
