@@ -25,6 +25,8 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
+      # an optimizer bug (Clang 18) once broke only this build
+      - run: blood test --release
       - run: blood build -o bfff-bin
       - name: Smoke test
         run: |
