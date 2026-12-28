@@ -641,6 +641,9 @@ pub struct Probe {
     /// Frizbee's end column and exact-match flag, if `known`.
     pub end_col: u16
     pub exact: bool
+    /// Upper bound on the score if frizbee's end column is `from` or further right; `NO_MATCH`
+    /// if it cannot be.
+    pub score_from: u32
 }
 
 pub fn Scanner.can_probe(s: Scanner, len: u64) -> bool { s.probes && len > 0 && len <= 128 }
@@ -653,28 +656,30 @@ pub fn Scanner.score_at(s: Scanner, level: u64, len: u64) -> u32 {
 
 /// Bounds the score of a path that `scan` accepts, trying loss levels `0..levels`. If none
 /// survives the result is `score_at(levels)`. Requires `can_probe(len)`.
-pub fn Scanner.probe(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64) -> Probe {
-    if len <= 64 { s.probe_words(hay, base, len, levels, false) } else { s.probe_wide(hay, base, len, levels) }
+pub fn Scanner.probe(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64, from: u64) -> Probe {
+    if len <= 64 { s.probe_words(hay, base, len, levels, from, false) } else { s.probe_wide(hay, base, len, levels, from) }
 }
 
 @inline(never)
-priv fn Scanner.probe_wide(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64) -> Probe {
-    s.probe_words(hay, base, len, levels, true)
+priv fn Scanner.probe_wide(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64, from: u64) -> Probe {
+    s.probe_words(hay, base, len, levels, from, true)
 }
 
 priv fn Scanner.at_most(s: Scanner, level: u64, len: u64) -> Probe {
-    Probe { score: s.score_at(level, len), known: false, end_col: 0, exact: false }
+    let score = s.score_at(level, len)
+    Probe { score, known: false, end_col: 0, exact: false, score_from: score }
 }
 
 /// The result for an alignment of the whole needle, in one piece, that ends at `end`.
-priv fn Scanner.known(s: Scanner, hay: [u8], base: u64, len: u64, level: u64, end: u64) -> Probe {
+priv fn Scanner.known(s: Scanner, hay: [u8], base: u64, len: u64, level: u64, end: u64, from: u64) -> Probe {
     let exact = len == s.n
     if exact {
         for i in 0..len {
             if hay[base + i] != s.distinct[s.row[i] / SCAN_WORDS] { exact = false }
         }
     }
-    Probe { score: (s.best - 4 * level + if exact { s.exact } else { 0 }).to_u32(), known: true, end_col: end.to_u16(), exact }
+    let score = (s.best - 4 * level + if exact { s.exact } else { 0 }).to_u32()
+    Probe { score, known: true, end_col: end.to_u16(), exact, score_from: if end >= from { score } else { NO_MATCH } }
 }
 
 /// Columns `k` further right; `below` is the word before `x`.
@@ -684,7 +689,7 @@ priv fn right(x: u64, below: u64, k: u64) -> u64 { (x << k) | (below >> (64 - k)
 
 @inline(always)
 @overflow(wrap)
-priv fn Scanner.probe_words(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64, two: bool) -> Probe {
+priv fn Scanner.probe_words(mut s: Scanner, hay: [u8], base: u64, len: u64, levels: u64, from: u64, two: bool) -> Probe {
     s.load(hay, base, len, if two { 2 } else { 1 })
     let n = s.n
 
@@ -722,7 +727,7 @@ priv fn Scanner.probe_words(mut s: Scanner, hay: [u8], base: u64, len: u64, leve
                 whole_end = end
             }
         }
-        if whole_level == 0 { return s.known(hay, base, len, 0, whole_end) }
+        if whole_level == 0 { return s.known(hay, base, len, 0, whole_end, from) }
     }
 
     let top = std.num.min(levels, PROBE_LEVELS)
@@ -812,9 +817,21 @@ priv fn Scanner.probe_words(mut s: Scanner, hay: [u8], base: u64, len: u64, leve
         if (m0[d] | m1[d] | tail0 | tail1) == 0 { continue }
         if d == whole_level && (tail0 | tail1) == 0 {
             let leftmost = if m0[d] != 0 { m0[d].trailing_zeros() } else { 64 + m1[d].trailing_zeros() }
-            if leftmost == whole_end { return s.known(hay, base, len, d, whole_end) }
+            if leftmost == whole_end { return s.known(hay, base, len, d, whole_end, from) }
         }
-        return s.at_most(d, len)
+        // the best alignment further right loses at least as much
+        let far0 = if from < 64 { ~first_n(from) } else { 0 }
+        let far1 = if from < 64 { std.u64.MAX } else if from < 128 { ~first_n(from - 64) } else { 0 }
+        let e = d
+        while e < top {
+            let t0: u64 = if e > 0 { k0[e - 1] } else { 0 }
+            let t1: u64 = if e > 0 { k1[e - 1] } else { 0 }
+            if (((m0[e] | t0) & far0) | ((m1[e] | t1) & far1)) != 0 { break }
+            e += 1
+        }
+        let p = s.at_most(d, len)
+        p.score_from = if from >= len { NO_MATCH } else { s.score_at(e, len) }
+        return p
     }
     s.at_most(top, len)
 }

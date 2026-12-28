@@ -117,8 +117,10 @@ priv fn scan_agrees(needle: [u8], hay: [u8], typos: u64, scoring: Scoring, lanes
         if bound == NO_MATCH || bound < hit.score.to_u32() { return false }
         if s.can_probe(hay.len()) {
             for levels in 0..PROBE_LEVELS + 1 {
-                let p = s.probe(buf, 0, hay.len(), levels)
+                let from = needle.len() * levels / 3
+                let p = s.probe(buf, 0, hay.len(), levels, from)
                 if p.score < hit.score.to_u32() { return false }
+                if hit.end_col.to_u64() >= from && (p.score_from == NO_MATCH || p.score_from < hit.score.to_u32()) { return false }
                 if p.known && !(p.score == hit.score.to_u32() && p.end_col == hit.end_col && p.exact == hit.exact) { return false }
             }
         }

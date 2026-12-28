@@ -375,21 +375,18 @@ pub fn Scorer.new(main: [u8], has_sep: bool, check_filename: bool, current: [u8]
 priv struct Bonuses {
     /// Percent of the query that the path ends with, 0 when too little to count.
     coverage: i64
-    /// The path match may end in the filename (full filename bonus), be the whole filename,
-    /// or leave it to the filename's own match, with a quality of at most `quality` in `scale`.
-    in_name: bool
+    /// A path match that ends in this column or further right counts as a filename match.
+    name_from: u64
     whole_name: bool
+    entry_point: bool
+    /// Upper bound on the filename's own match, out of `scale`; negative while not looked up.
     quality: i64
     scale: i64
-    entry_point: bool
 }
 
-priv fn Bonuses.total(b: Bonuses, base: i64) -> i64 {
-    let full = std.num.min(base / 6, 30)
-    let name = if b.in_name { full } else if b.quality > 0 { full * b.quality / b.scale } else { 0 }
-    if b.whole_name { name = std.num.max(name, base / 5 * 2) }
-    if b.entry_point { name = std.num.max(name, base * 5 / 100) }
-    base + name + base * b.coverage / 100
+priv fn Bonuses.full(b: Bonuses, base: i64) -> i64 {
+    let name = std.num.min(base / 6, 30)
+    if b.whole_name { std.num.max(name, base / 5 * 2) } else { name }
 }
 
 /// Percent of the query that a path ends with, as far as fff counts it.
@@ -401,30 +398,28 @@ priv fn Scorer.coverage(sc: Scorer, path: [u8]) -> i64 {
     if coverage >= 30 { coverage.to_i64() } else { 0 }
 }
 
-/// Bonuses any path of this shape could get, without looking at its filename.
-priv fn Scorer.loose_bonuses(sc: Scorer, ix: Index, file: u32) -> Bonuses {
+priv fn Scorer.bonuses(sc: Scorer, ix: Index, file: u32) -> Bonuses {
     let fi = file.to_u64()
     let start = ix.start[fi].to_u64()
-    let name_len = ix.len[fi].to_u64() - ix.fname[fi].to_u64()
-    Bonuses { coverage: sc.coverage(ix.arena[start..start + ix.len[fi].to_u64()]), in_name: true, whole_name: name_len == sc.main.len(), quality: 0, scale: 1, entry_point: name_len >= 5 && name_len <= 11 }
+    let fname = ix.fname[fi].to_u64()
+    let len = ix.len[fi].to_u64()
+    let needle_len = sc.main.len()
+    Bonuses {
+        coverage: sc.coverage(ix.arena[start..start + len]),
+        // fff subtracts with saturation, so every match counts for a file in the root directory
+        name_from: if fname == 0 { 0 } else { fname + needle_len - 1 },
+        whole_name: len - fname == needle_len,
+        entry_point: is_special_entry_point_file(ix.arena[start + fname..start + len]),
+        quality: if sc.check_filename { -1 } else { 0 },
+        scale: std.num.min(needle_len, 65535).to_i64() * 16,
+    }
 }
 
-priv fn Scorer.tighten(mut sc: Scorer, ix: Index, file: u32, mut b: Bonuses) {
+priv fn Scorer.look_up_quality(mut sc: Scorer, ix: Index, file: u32, mut b: Bonuses) {
     let fi = file.to_u64()
-    let needle_len = sc.main.len()
-    let start = ix.start[fi].to_u64() + ix.fname[fi].to_u64()
-    let name_len = ix.len[fi].to_u64() - ix.fname[fi].to_u64()
-    b.entry_point = b.entry_point && is_special_entry_point_file(ix.arena[start..start + name_len])
-    // a path match counts as a filename match when it ends at least a needle's length into the
-    // name, and always does for a file in the root directory
-    b.in_name = name_len >= needle_len || ix.fname[fi] == 0
-    if !b.in_name && sc.check_filename {
-        let name_score = sc.name_scanner.scan(ix.arena, start, name_len)
-        if name_score != NO_MATCH {
-            b.scale = std.num.min(needle_len, 65535).to_i64() * 16
-            b.quality = std.num.min(name_score.to_i64(), b.scale)
-        }
-    }
+    let fname = ix.fname[fi].to_u64()
+    let score = sc.name_scanner.scan(ix.arena, ix.start[fi].to_u64() + fname, ix.len[fi].to_u64() - fname)
+    b.quality = if score == NO_MATCH { 0 } else { std.num.min(score.to_i64(), b.scale) }
 }
 
 pub fn Scorer.score(mut sc: Scorer, ix: Index, pm: Match) -> Hit {
@@ -660,6 +655,8 @@ priv struct Judge {
     scorer: Scorer
     /// The second part ran first, so filename checks use the first part's end column.
     swapped: bool
+    /// Bound on that part's score if its match ends in the filename, `NO_MATCH` if it does not.
+    named: u32
 }
 
 priv fn Judge.new(q: Query, order: [u64], typos: [u64], swapped: bool, has_sep: bool, check_filename: bool, current: str, max_typos: u64, scoring: Scoring, lanes: Lanes) -> Judge {
@@ -676,6 +673,7 @@ priv fn Judge.new(q: Query, order: [u64], typos: [u64], swapped: bool, has_sep: 
         scratch: SwScratch.new(),
         scorer: Scorer.new(q.parts[0], has_sep, check_filename, current, max_typos, scoring, lanes),
         swapped,
+        named: 0,
     }
 }
 
@@ -701,11 +699,32 @@ priv fn guess_reached_by(cands: [Cand], keep: u64) -> u32 {
     b.to_u32()
 }
 
+/// The part whose end column decides whether a match is in the filename.
+priv fn Judge.anchor(j: Judge) -> u64 { if j.swapped { 1 } else { 0 } }
+
+priv fn Judge.combined(j: Judge, named: bool) -> i64 {
+    let score: u32 = 0
+    for k in 0..j.found.len() {
+        let part = if named && k == j.anchor() { j.named } else { j.found[k].score }
+        score = if k == 0 { part } else { combine(score, part, j.found.len().to_u32()) }
+    }
+    score.to_i64()
+}
+
 /// Whether a candidate can still get into `top` with the part scores in `found`.
-priv fn Judge.in_reach(j: Judge, ix: Index, file: u32, b: Bonuses, top: TopK) -> bool {
-    let score = j.found[0].score
-    for k in 1..j.found.len() { score = combine(score, j.found[k].score, j.found.len().to_u32()) }
-    top.admits(ix, file, b.total(score.to_i64()))
+priv fn Judge.in_reach(mut j: Judge, ix: Index, file: u32, mut b: Bonuses, top: TopK) -> bool {
+    let base = j.combined(false)
+    let aligned = base + base * b.coverage / 100
+    if top.admits(ix, file, aligned + if b.whole_name { b.full(base) } else if b.entry_point { base * 5 / 100 } else { 0 }) { return true }
+    if j.named != NO_MATCH {
+        let base = j.combined(true)
+        if top.admits(ix, file, base + base * b.coverage / 100 + b.full(base)) { return true }
+    }
+    if b.quality < 0 {
+        if !top.admits(ix, file, aligned + b.full(base)) { return false }
+        j.scorer.look_up_quality(ix, file, mut b)
+    }
+    b.quality > 0 && top.admits(ix, file, aligned + b.full(base) * b.quality / b.scale)
 }
 
 /// Offers a candidate to `top`, unless a bound on its score shows that it cannot get in.
@@ -716,29 +735,40 @@ priv fn Judge.rank(mut j: Judge, ix: Index, cand: Cand, mut top: TopK) {
     let start = ix.start[fi].to_u64()
     let len = ix.len[fi].to_u64()
     let parts = j.matchers.len()
+    let anchor = j.anchor()
 
-    let bonuses = j.scorer.loose_bonuses(ix, file)
-    if !top.admits(ix, file, bonuses.total(cand.bound.to_i64())) { return }
-    j.scorer.tighten(ix, file, mut bonuses)
-    if !top.admits(ix, file, bonuses.total(cand.bound.to_i64())) { return }
+    let bonuses = j.scorer.bonuses(ix, file)
+    let most = cand.bound.to_i64()
+    if !top.admits(ix, file, most + most * bonuses.coverage / 100 + std.num.max(bonuses.full(most), most * 5 / 100)) { return }
 
     j.found.clear()
     for k in 0..parts {
-        let most = if j.scanners[k].can_probe(len) { j.scanners[k].score_at(0, len) } else { std.num.min(j.scanners[k].scan(ix.arena, start, len), UNBOUNDED) }
-        j.found.push(Probe { score: most, known: false, end_col: 0, exact: false })
+        let score = if parts == 1 { cand.bound.to_u32() } else { std.num.min(j.scanners[k].scan(ix.arena, start, len), UNBOUNDED) }
+        j.found.push(Probe { score, known: false, end_col: 0, exact: false, score_from: score })
     }
-    for k in 0..parts {
+    j.named = if bonuses.name_from < len { j.found[anchor].score } else { NO_MATCH }
+    if !j.in_reach(ix, file, mut bonuses, top) { return }
+    for step in 0..parts {
+        // the anchor first: it settles the filename bonus
+        let k = if step == 0 { anchor } else if step == anchor { 0 } else { step }
         if !j.scanners[k].can_probe(len) { continue }
         // no need to tell apart loss levels that are out of reach
+        let most = j.found[k].score
+        let named = j.named
         let levels: u64 = 0
         while levels < PROBE_LEVELS {
-            j.found[k].score = j.scanners[k].score_at(levels, len)
-            if !j.in_reach(ix, file, bonuses, top) { break }
+            j.found[k].score = std.num.min(most, j.scanners[k].score_at(levels, len))
+            if k == anchor && named != NO_MATCH { j.named = std.num.min(named, j.found[k].score) }
+            if !j.in_reach(ix, file, mut bonuses, top) { break }
             levels += 1
         }
         if levels == 0 { return }
-        j.found[k] = j.scanners[k].probe(ix.arena, start, len, levels)
-        if !j.in_reach(ix, file, bonuses, top) { return }
+        let p = j.scanners[k].probe(ix.arena, start, len, levels, if k == anchor { bonuses.name_from } else { 0 })
+        if !p.known { p.score = std.num.min(most, p.score) }
+        j.found[k] = p
+        // `NO_MATCH` is above every score: either one rules the filename out
+        if k == anchor { j.named = if named == NO_MATCH { NO_MATCH } else if p.score_from == NO_MATCH { NO_MATCH } else { std.num.min(named, p.score_from) } }
+        if !j.in_reach(ix, file, mut bonuses, top) { return }
     }
 
     let acc = Match { index: file, score: 0, end_col: 0, exact: false }
