@@ -844,11 +844,15 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     if !fuzzy {
         // no fuzzy text: every candidate scores zero and ties resolve by mtime, then index order
         let top = TopK.new(keep)
+        // once the page is full, most files are older than the last one on it
+        let oldest: u64 = 0
+        let h = zero_hit()
         for k in 0..wn {
             let fi: u32 = if all { k.to_u32() } else { work[k] }
-            let h = zero_hit()
+            if ix.mtime[fi.to_u64()] < oldest { continue }
             h.file = fi
             top.push(ix, h)
+            if top.worst_kept() is .Some(last) { oldest = ix.mtime[last.file.to_u64()] }
         }
         return SearchResult { hits: top.page(ix, o.offset), total_matched: wn, unsupported: "" }
     }
@@ -882,6 +886,10 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
         if vi == first { continue }
         order.push(valid[vi])
         typos.push(if vi > 0 { std.num.min(max_typos, q.parts[valid[vi]].len()) } else { max_typos })
+    }
+    // a part that is too long for every path matches none, whatever its matcher would cost
+    for k in 0..order.len() {
+        if q.parts[order[k]].len() > ix.longest + typos[k] { return empty_result("") }
     }
     let none: [Cand; 0] = []
     let found = scan_part(ix, q.parts[order[0]], typos[0], scoring, o.lanes, Pool { files: work, prev: none, prev_parts: [], done: 0, parts: 0 }, wn, o.threads)

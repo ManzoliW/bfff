@@ -15,6 +15,7 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
 
+--limit defaults to 50; 0 means every result.
 Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2: fff's fuzzy scores depend on
 the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
 """
@@ -143,13 +144,30 @@ priv fn fnv1a(data: [u8]) -> u64 {
     h
 }
 
-priv fn push_path(mut out: std.bytes.Bytes, ix: Index, file: u32) {
-    let fi = file.to_u64()
-    let s = ix.start[fi].to_u64()
-    out.push_bytes(ix.arena[s..s + ix.len[fi].to_u64()])
+// --- user-facing commands ---
+
+/// Appends file names and lines for people: control characters are written as `\xNN`, so that a
+/// name or a line cannot drive the terminal or pass for a second result. `text` is UTF-8.
+priv fn push_visible(mut out: std.bytes.Bytes, text: [u8], keep_tabs: bool) {
+    let hex: [u8] = "0123456789ABCDEF"
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        // C1 controls are U+0080 to U+009F: C2 80 to C2 9F
+        let c1 = b >= 0x80 && b < 0xA0 && i > 0 && text[i - 1] == 0xC2
+        if !c1 && b != 0x7F && (b >= 0x20 || (b == '\t' && keep_tabs)) { continue }
+        out.push_bytes(text[from..if c1 { i - 1 } else { i }])
+        out.push_str("\\x")
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 15).to_u64()])
+        from = i + 1
+    }
+    out.push_bytes(text[from..text.len()])
 }
 
-// --- user-facing commands ---
+priv fn warn_skipped(ix: Index) needs { std.sys.Stdio } {
+    if ix.skipped > 0 { std.sys.Stdio.eprintln("bfff: ${ix.skipped} files or folders could not be read and are missing from the results") }
+}
 
 priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let ix = Index.build(f.dir)?
@@ -163,10 +181,11 @@ priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     for k in 0..r.hits.len() {
         let h = r.hits[k]
         out.push_str("${h.total}\t${h.match_type.name()}\t")
-        push_path(mut out, ix, h.file)
+        push_visible(mut out, ix.path(h.file), false)
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(out)?
+    warn_skipped(ix)
     std.sys.Stdio.eprintln("${r.hits.len()} of ${r.total_matched} matches, ${ix.count()} files indexed")
     if r.total_matched == 0 { 1 } else { 0 }
 }
@@ -175,8 +194,11 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     let ix = Index.build(f.dir)?
     let q = Query.parse(f.query, true)
     let reader = Reader.new(ix)
-    let cache = ContentCache.new(ix.count())
-    let r = grep(ix, mut cache, q, GrepOptions { page_limit: f.limit, threads: thread_count(f) }, mut reader)
+    // nothing searches these files a second time
+    let cache = ContentCache.none(ix.count())
+    // like `find`: 0 means no limit
+    let page_limit = if f.limit == 0 { std.u64.MAX } else { f.limit }
+    let r = grep(ix, mut cache, q, GrepOptions { page_limit, threads: thread_count(f) }, mut reader)
     ContentCache.close(move cache)
     if r.unsupported.len() > 0 {
         std.sys.Stdio.eprintln("bfff: ${r.unsupported}")
@@ -185,12 +207,13 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     let out = std.bytes.Bytes.new()
     for k in 0..r.lines.matches.len() {
         let m = r.lines.matches[k]
-        push_path(mut out, ix, m.file)
+        push_visible(mut out, ix.path(m.file), false)
         out.push_str(":${m.line}:${m.col + 1}:")
-        out.push_str(std.text.from_utf8_lossy(r.lines.line(m)))
+        push_visible(mut out, std.text.from_utf8_lossy(r.lines.line(m)), true)
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(out)?
+    warn_skipped(ix)
     std.sys.Stdio.eprintln("${r.lines.matches.len()} matching lines in ${r.files_with_matches} files (${r.searched} of ${r.filtered} candidate files searched)")
     if r.lines.matches.len() == 0 { 1 } else { 0 }
 }
@@ -202,7 +225,7 @@ priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
     let took = std.perf.now_ns() - t0
     let out = std.bytes.Bytes.new()
     for i in 0..ix.count() {
-        push_path(mut out, ix, i.to_u32())
+        out.push_bytes(ix.path(i.to_u32()))
         out.push_str("\t${ix.size[i]}\t${ix.mtime[i]}\t${if ix.binary[i] { 1u8 } else { 0u8 }}\n")
     }
     std.sys.Stdio.write_out(out)?
@@ -250,7 +273,7 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks
             for k in 0..r.hits.len() {
                 let h = r.hits[k]
                 out.push_str("R\t$k\t${h.total}\t${h.base}\t${h.filename_bonus}\t${h.distance_penalty}\t${h.current_file_penalty}\t${h.path_alignment_bonus}\t${h.match_type.name()}\t")
-                push_path(mut out, ix, h.file)
+                out.push_bytes(ix.path(h.file))
                 out.push_byte('\n')
             }
         }
@@ -299,7 +322,7 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.
             for k in 0..r.lines.matches.len() {
                 let m = r.lines.matches[k]
                 out.push_str("M\t")
-                push_path(mut out, ix, m.file)
+                out.push_bytes(ix.path(m.file))
                 out.push_str("\t${m.line}\t${m.col}\t${m.byte_offset}\t")
                 // highlight ranges, then length and FNV-1a hash of the (lossy UTF-8) line text
                 for j in 0..m.span_count.to_u64() {
@@ -323,7 +346,9 @@ priv fn frizbee_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
     let needle = args[2]
     let good = true
     let max_typos = number(args[3], mut good)
-    if !good {
+    let plain = needle.len() > 0 && needle.len() <= 65535 && max_typos <= needle.len()
+    for i in 0..needle.len() { plain = plain && needle.byte(i) < 128 }
+    if !good || !plain {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }

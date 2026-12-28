@@ -7,12 +7,15 @@ namespace bfff
 // not ported.
 
 pub const MAX_LINE_DISPLAY_LEN: u64 = 512
+/// Larger files are never searched (fff's default `max_file_size`).
+pub const MAX_GREP_FILE_SIZE: u64 = 10485760
 
 @derive(Copy)
 pub struct GrepOptions {
     pub page_limit: u64 = 50
     pub max_matches_per_file: u64 = 200
-    pub max_file_size: u64 = 10485760
+    /// At most `MAX_GREP_FILE_SIZE`.
+    pub max_file_size: u64 = MAX_GREP_FILE_SIZE
     pub threads: u64 = 1
 }
 
@@ -158,6 +161,11 @@ priv fn ContentCache.install(mut c: ContentCache, ix: Index, file: u32, max_file
         },
         .Err(_) => {},
     }
+}
+
+/// A cache that stays empty, for a process that searches once.
+pub fn ContentCache.none(file_count: u64) -> ContentCache {
+    ContentCache { maps: Vec.new_linear(), slot: Vec.filled(file_count, 0), bytes: 0, max_files: 0, max_bytes: 0 }
 }
 
 pub fn ContentCache.cached_files(c: ContentCache) -> u64 { c.maps.len() }
@@ -450,8 +458,7 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         for k in 0..all.len() {
             let fi = all[k].to_u64()
             if ix.size[fi] > o.max_file_size { continue }
-            let s = ix.start[fi].to_u64()
-            if !constraints_match(cs, ix.arena[s..s + ix.len[fi].to_u64()], ix.fname[fi].to_u64()) { continue }
+            if !constraints_match(cs, ix.path(all[k]), ix.fname[fi].to_u64()) { continue }
             some.push(all[k])
         }
     }

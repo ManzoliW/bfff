@@ -5,7 +5,7 @@
 #   FFFREF=path/to/fffref BFFF=path/to/bfff bench/verify.sh CORPUS_DIR [CORPUS_DIR...]
 #
 # Each corpus must be a plain directory (no .git): git status/recency boosts are not ported.
-# Give its files different modification times (bench/mtimes.py): both tools order by them.
+# Give its files different modification times (bench/set_mtimes.py): both tools order by them.
 # The parts run at the same time; JOBS=1 runs them one after the other on a small machine.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)

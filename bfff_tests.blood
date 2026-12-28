@@ -270,7 +270,7 @@ test "top-k pruning: cases random paths rarely reach" {
 
 priv fn index_with_mtimes(mtimes: [u64]) -> Index {
     let n = mtimes.len()
-    Index { root: "", root_os: std.path.OsPath.from_str(""), git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), text_files: [], largest_text: 0 }
+    Index { root: "", root_os: std.path.OsPath.from_str(""), git: false, arena: [], start: Vec.filled(n, 0), len: Vec.filled(n, 0), fname: Vec.filled(n, 0), size: Vec.filled(n, 0), mtime: std.slice.to_vec(mtimes), binary: Vec.filled(n, false), text_files: [], largest_text: 0, longest: 65535, skipped: 0 }
 }
 
 test "the kept hits are the best ones, in any order of arrival" (seed: u64) {
@@ -464,6 +464,15 @@ test "directory distance: fff's calculate_distance_penalty cases" {
     assert root.penalty("src/") == 0
     let deep = Distance.new("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/file")
     assert deep.penalty("elsewhere/") == -20
+}
+
+test "terminal output: control characters are shown, not sent" {
+    let out = std.bytes.Bytes.new()
+    push_visible(mut out, "a\x1b[2Jb\r\n\tc\x7f", false)
+    assert std.slice.eq(out, "a\\x1B[2Jb\\x0D\\x0A\\x09c\\x7F")
+    out.clear()
+    push_visible(mut out, "\tcaf\u{e9} \u{9b}31m \u{a0}", true)
+    assert std.slice.eq(out, "\tcaf\u{e9} \\x9B31m \u{a0}")
 }
 
 test "literal finder: exact and ASCII case-insensitive" {
