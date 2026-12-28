@@ -506,8 +506,8 @@ pub fn Scorer.score(mut sc: Scorer, ix: Index, pm: Match) -> Hit {
 // Search driver (score.rs `fuzzy_match_and_score_files`, `match_fuzzy_parts`)
 // ---------------------------------------------------------------------------
 
-pub const PARALLEL_SCORING_MIN_MATCHES: u64 = 8192
-pub const SCORING_CHUNK_SIZE: u64 = 4096
+priv const PARALLEL_RANKING_MIN_MATCHES: u64 = 2048
+priv const RANKING_CHUNK: u64 = 512
 
 pub fn fff_scoring(has_upper: bool) -> Scoring {
     let s = Scoring {}
@@ -926,8 +926,8 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
     }
 
     let workers = std.num.min(o.threads, std.tasks.Tasks.width())
-    if count >= PARALLEL_SCORING_MIN_MATCHES && workers > 1 {
-        let chunks = (count + SCORING_CHUNK_SIZE - 1) / SCORING_CHUNK_SIZE
+    if count >= PARALLEL_RANKING_MIN_MATCHES && workers > 1 {
+        let chunks = (count + RANKING_CHUNK - 1) / RANKING_CHUNK
         let next = std.sync.Atomic.new(0u64)
         let floor = top.worst_kept()
         let tops: Vec<Vec<Hit>> = std.tasks.run_workers(workers) { _w =>
@@ -937,8 +937,8 @@ pub fn search(ix: Index, q: Query, o: SearchOptions) -> SearchResult needs { std
             while true {
                 let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
                 if c >= chunks { break }
-                let lo = c * SCORING_CHUNK_SIZE
-                j.rank_span(ix, cands, bounds, lo, std.num.min(lo + SCORING_CHUNK_SIZE, count), seed_end, seed_guess, mut local)
+                let lo = c * RANKING_CHUNK
+                j.rank_span(ix, cands, bounds, lo, std.num.min(lo + RANKING_CHUNK, count), seed_end, seed_guess, mut local)
             }
             TopK.into_items(move local)
         }
