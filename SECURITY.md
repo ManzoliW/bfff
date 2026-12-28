@@ -34,6 +34,7 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 ## Limits you should know
 
 - Blood is pre-alpha. Its own policy says that the ownership checker "is early pre-alpha and still accepts some unsafe programs". bfff has no `unsafe` code and no native code of its own, but that is not a proof of memory safety.
+- To list folders fast, bfff calls the operating system directly, through `std.os.Libc` from Blood's standard library. The compiler still refuses code in bfff that starts a process or uses `std.sys.Net`, but it can no longer rule out a network connection made through `std.os.Libc`. Up to 0.3.1 it could. bfff makes none: only `index.blood` and `main.blood` can reach `std.os.Libc`, and they use it to open, list and look up folders and files.
 - bfff is not a sandbox. Its one dependency, Blood's `walk`, has file-system and environment access and is allowed to call native code (for a macOS system call that Linux builds do not use).
 - An index out of range or an integer overflow stops the program with exit code 101 instead of corrupting memory. If input can trigger that, it is a bug: please report it.
 - A saved index can miss a change that the file system does not record. That can happen when a program keeps writing to a file through a memory map, or on file systems without reliable change times. Git has the same limit. Without `--indexed` every file is read.

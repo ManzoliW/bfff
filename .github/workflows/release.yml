@@ -1,0 +1,39 @@
+# A tag such as v0.4.0 publishes the program that has just passed every check of CI.
+name: Release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - name: The tag, the program and the changelog agree on the version
+        run: |
+          (cd dist && sha256sum -c *.sha256)
+          tar -xzf dist/bfff-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          [ "$("$RUNNER_TEMP/bfff-linux-x86_64/bfff" --version)" = "bfff ${GITHUB_REF_NAME#v}" ]
+          awk -v v="## ${GITHUB_REF_NAME#v} " 'index($0, v) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md |
+            sed "s#](\./#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/#g" > notes.md
+          grep -q . notes.md
+          printf '\n## Download\n\n`bfff-linux-x86_64.tar.gz` runs on Linux x86-64 with AVX2 and glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9 and later. It is the file that CI compared with fff.\n' >> notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag --title "bfff ${GITHUB_REF_NAME#v}" --notes-file notes.md

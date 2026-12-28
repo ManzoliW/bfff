@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 - 2026-12-28
+
+New: **a ready-made program for Linux**, `bfff-linux-x86_64.tar.gz`, so that you need neither Blood nor Clang. It runs on x86-64 with AVX2 and glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 and later), and it is the same file that CI compared with fff. `bfff --version` prints the version.
+
+Faster listing of files. Measured on one laptop, with the sources of VS Code and Linux:
+
+- The index builds 1.4x as fast as in 0.3.1 with 1 thread, and 1.6–2.2x with 4. Folders are listed with direct system calls into buffers that are used again, and files are looked up relative to their open folder.
+- `bfff find` is 2.0–3.6x as fast. It no longer asks the system for the size and time of every file, only for those of the files that tie for a place on the page. When thousands tie, it is 1.2–1.4x as fast.
+- `rg --files | fzf` now takes 3.1–4.9x as long as `bfff find` on the laptop. The server, where 0.3.1 lost by up to 1.9x, has not measured the new version yet.
+- Searching an index that is already in memory is as fast as before, and memory use is the same or slightly lower.
+
+Fixed, all compared with fff:
+
+- **A rule such as `!.git*` in an ignore file made bfff index the inside of `.git`**, whose `config` can hold credentials. It never does that now, like fff.
+- Outside a git repository and with two or more threads, 0.2.0 to 0.3.1 listed files in `target/debug`, `go/pkg/mod` and other skipped folders whose rule spans two folders. With one thread they were right.
+- Files whose details cannot be read are listed with size 0 and time 0 instead of left out.
+- With a relative path as the root, bfff went slightly deeper than fff near the longest path that the system opens.
+- An unreadable root folder is now an error instead of an empty result with a warning.
+
+For programs that use bfff as a package:
+
+- `Index.build` and `Index.build_stamped` also need `std.os.Libc` and `walk.DarwinBulkSys`, and the dependency on bfff needs `allow_ffi: true`.
+- New: `Index.list` and `search_listing`, which work without sizes and times, and `Query.ranks`.
+- The compiler can no longer rule out that code in bfff opens a network connection. [SECURITY.md](./SECURITY.md#limits-you-should-know) explains why.
+
 ## 0.3.1 - 2026-12-28
 
 Fixed: **0.2.0 and 0.3.0 could give wrong fuzzy search results when built with Clang 18**, which is the default on Ubuntu 24.04. Some files were missing, others appeared more than once, and with two or more threads the order changed on every run. If you built one of these versions with Clang 18, build again with 0.3.1.

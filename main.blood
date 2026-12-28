@@ -4,16 +4,20 @@ namespace bfff
 // `--queries FILE` speak the line protocol of the Rust reference harness (bench/fffref)
 // so both implementations can be diffed and timed with the same script.
 
+/// The same as in `package.blood`; CI compares them.
+const VERSION: str = "0.4.0"
+
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood
 
   bfff find DIR QUERY   [--limit N] [--current FILE] [--threads N]
   bfff grep DIR PATTERN [--limit N] [--threads N] [--indexed]
   bfff index DIR [--content-index]
-  bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet]
+  bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet] [--listed]
   bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--content-index | --indexed]
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
+  bfff --version
 
 --limit defaults to 50; 0 means every result. A grep that reaches its limit still finishes the
 file it is in, and shows at most 200 lines per file unless the limit is 0.
@@ -24,7 +28,7 @@ the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints th
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, FffFs, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
         run() catch {
             std.sys.IoError { path, kind } => {
                 std.sys.Stdio.eprintln("bfff: i/o error: $path")
@@ -38,11 +42,17 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "lanes" {
         let line = std.bytes.Bytes.new()
         line.push_str("${Lanes.detect().name()}\n")
+        std.sys.Stdio.write_out(line)?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        let line = std.bytes.Bytes.new()
+        line.push_str("bfff $VERSION\n")
         std.sys.Stdio.write_out(line)?
         return 0
     }
@@ -77,6 +87,7 @@ priv struct Flags {
     limit: u64 = 50
     current: str = ""
     quiet: bool = false
+    listed: bool = false
     content_index: bool = false
     indexed: bool = false
     lanes: Lanes
@@ -89,6 +100,8 @@ priv fn parse_flags(args: Vec<str>) -> Flags {
         let a = args[i]
         if a == "--quiet" {
             f.quiet = true
+        } else if a == "--listed" {
+            f.listed = true
         } else if a == "--content-index" {
             f.content_index = true
         } else if a == "--indexed" {
@@ -178,10 +191,16 @@ priv fn warn_skipped(ix: Index) needs { std.sys.Stdio } {
     if ix.skipped > 0 { std.sys.Stdio.eprintln("bfff: ${ix.skipped} files or folders could not be read and are missing from the results") }
 }
 
-priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let ix = Index.build(f.dir)?
+priv fn find_once(ix: Index, q: Query, listing: bool, o: SearchOptions) -> SearchResult needs { std.sys.Fs, std.tasks.Tasks } {
+    if listing { search_listing(ix, q, o) } else { search(ix, q, o) }
+}
+
+priv fn find_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let q = Query.parse(f.query, false)
-    let r = search(ix, q, SearchOptions { limit: f.limit, current_file: f.current.clone(), threads: thread_count(f), lanes: f.lanes })
+    // files that all tie need all their times
+    let listing = q.ranks()
+    let ix = if listing { Index.list(f.dir)? } else { Index.build(f.dir)? }
+    let r = find_once(ix, q, listing, SearchOptions { limit: f.limit, current_file: f.current.clone(), threads: thread_count(f), lanes: f.lanes })
     if r.unsupported.len() > 0 {
         std.sys.Stdio.eprintln("bfff: ${r.unsupported}")
         return 2
@@ -220,7 +239,7 @@ priv fn use_saved_index(f: Flags, ix: Index, mut cache: ContentCache) needs { st
     }
 }
 
-priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let ix = if f.indexed { Index.build_stamped(f.dir)? } else { Index.build(f.dir)? }
     let q = Query.parse(f.query, true)
     let reader = Reader.new(ix)
@@ -258,7 +277,7 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
 }
 
 /// Prints the index as `path size mtime binary`, in index order, and the build time on stderr.
-priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     let ix = Index.build(args[1])?
     let content: u64 = 0
@@ -282,8 +301,8 @@ priv fn index_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
 // --- reference-harness protocol ---
 
 /// What the timed loops time: a search and, as in the reference harness, freeing its result.
-priv fn search_once(ix: Index, q: Query, o: SearchOptions) needs { std.tasks.Tasks } {
-    let r = search(ix, q, o)
+priv fn search_once(ix: Index, q: Query, listing: bool, o: SearchOptions) needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = find_once(ix, q, listing, o)
     let _ = r.hits.len().black_box()
 }
 
@@ -292,8 +311,8 @@ priv fn grep_once(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, 
     let _ = r.lines.matches.len().black_box()
 }
 
-priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    let ix = Index.build(f.dir)?
+priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let ix = if f.listed { Index.list(f.dir)? } else { Index.build(f.dir)? }
     let text = std.sys.Fs.read_text(f.queries)?
     let out = std.bytes.Bytes.new()
     let threads = thread_count(f)
@@ -302,7 +321,7 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         let line = lines[li]
         let q = Query.parse(line, false)
         let o = SearchOptions { limit: f.limit, current_file: f.current.clone(), threads, lanes: f.lanes }
-        let r = search(ix, q, o)
+        let r = find_once(ix, q, f.listed, o)
         if r.unsupported.len() > 0 {
             out.push_str("U\t$line\t${r.unsupported}\n")
             continue
@@ -310,11 +329,11 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         let med: u64 = 0
         let min: u64 = 0
         if f.iters > 0 {
-            for w in 0..3 { search_once(ix, q, o) }
+            for w in 0..3 { search_once(ix, q, f.listed, o) }
             let times: Vec<u64> = Vec.with_capacity(f.iters)
             for it in 0..f.iters {
                 let t0 = std.perf.now_ns()
-                search_once(ix, q, o)
+                search_once(ix, q, f.listed, o)
                 times.push(std.perf.now_ns() - t0)
             }
             let (a, b) = median_min(mut times)
@@ -335,7 +354,7 @@ priv fn fuzzy_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     0
 }
 
-priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let ix = if f.indexed { Index.build_stamped(f.dir)? } else { Index.build(f.dir)? }
     let text = std.sys.Fs.read_text(f.queries)?
     let out = std.bytes.Bytes.new()

@@ -1,0 +1,48 @@
+0.3.1: list vscode 4thr rg --files 46.08 | bfff index 45.88
+0.3.1: command vscode 4thr mo rg --files | fzf 49.08 | bfff find 30.35
+0.3.1: command vscode 4thr controller rg --files | fzf 52.57 | bfff find 30.55
+0.3.1: command vscode 4thr contrller rg --files | fzf 53.70 | bfff find 29.24
+0.3.1: command vscode 4thr editorservice rg --files | fzf 48.94 | bfff find 34.58
+0.3.1: command vscode 4thr src/vs/workbench rg --files | fzf 57.91 | bfff find 30.10
+0.4.0: list vscode 4thr rg --files 45.89 | bfff index 20.92
+0.4.0: command vscode 4thr mo rg --files | fzf 48.64 | bfff find 11.19
+0.4.0: command vscode 4thr controller rg --files | fzf 51.49 | bfff find 10.44
+0.4.0: command vscode 4thr contrller rg --files | fzf 52.38 | bfff find 10.99
+0.4.0: command vscode 4thr editorservice rg --files | fzf 49.27 | bfff find 12.25
+0.4.0: command vscode 4thr src/vs/workbench rg --files | fzf 57.36 | bfff find 15.08
+0.3.1: list vscode 1thr rg --files 69.48 | bfff index 72.57
+0.3.1: command vscode 1thr mo rg --files | fzf 90.13 | bfff find 54.79
+0.3.1: command vscode 1thr controller rg --files | fzf 92.87 | bfff find 55.33
+0.3.1: command vscode 1thr contrller rg --files | fzf 92.95 | bfff find 56.02
+0.3.1: command vscode 1thr editorservice rg --files | fzf 87.69 | bfff find 61.12
+0.3.1: command vscode 1thr src/vs/workbench rg --files | fzf 127.01 | bfff find 67.21
+0.4.0: list vscode 1thr rg --files 70.26 | bfff index 44.48
+0.4.0: command vscode 1thr mo rg --files | fzf 90.35 | bfff find 22.96
+0.4.0: command vscode 1thr controller rg --files | fzf 95.99 | bfff find 23.59
+0.4.0: command vscode 1thr contrller rg --files | fzf 96.37 | bfff find 23.23
+0.4.0: command vscode 1thr editorservice rg --files | fzf 86.31 | bfff find 24.95
+0.4.0: command vscode 1thr src/vs/workbench rg --files | fzf 107.08 | bfff find 31.98
+0.3.1: list linux 4thr rg --files 74.01 | bfff index 100.71
+0.3.1: command linux 4thr mo rg --files | fzf 76.44 | bfff find 74.09
+0.3.1: command linux 4thr controller rg --files | fzf 72.27 | bfff find 71.05
+0.3.1: command linux 4thr contrller rg --files | fzf 72.11 | bfff find 73.90
+0.3.1: command linux 4thr makefile rg --files | fzf 69.54 | bfff find 68.92
+0.3.1: command linux 4thr drivers/net rg --files | fzf 79.49 | bfff find 75.67
+0.4.0: list linux 4thr rg --files 67.55 | bfff index 57.26
+0.4.0: command linux 4thr mo rg --files | fzf 75.52 | bfff find 21.83
+0.4.0: command linux 4thr controller rg --files | fzf 70.46 | bfff find 20.10
+0.4.0: command linux 4thr contrller rg --files | fzf 73.60 | bfff find 20.63
+0.4.0: command linux 4thr makefile rg --files | fzf 70.13 | bfff find 21.50
+0.4.0: command linux 4thr drivers/net rg --files | fzf 84.23 | bfff find 25.65
+0.3.1: list linux 1thr rg --files 134.06 | bfff index 181.01
+0.3.1: command linux 1thr mo rg --files | fzf 177.28 | bfff find 167.84
+0.3.1: command linux 1thr controller rg --files | fzf 171.24 | bfff find 168.18
+0.3.1: command linux 1thr contrller rg --files | fzf 167.48 | bfff find 167.70
+0.3.1: command linux 1thr makefile rg --files | fzf 171.27 | bfff find 176.90
+0.3.1: command linux 1thr drivers/net rg --files | fzf 207.95 | bfff find 186.92
+0.4.0: list linux 1thr rg --files 141.86 | bfff index 133.80
+0.4.0: command linux 1thr mo rg --files | fzf 182.44 | bfff find 49.22
+0.4.0: command linux 1thr controller rg --files | fzf 208.61 | bfff find 52.23
+0.4.0: command linux 1thr contrller rg --files | fzf 179.60 | bfff find 52.60
+0.4.0: command linux 1thr makefile rg --files | fzf 181.24 | bfff find 57.54
+0.4.0: command linux 1thr drivers/net rg --files | fzf 197.49 | bfff find 61.35

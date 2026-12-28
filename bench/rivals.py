@@ -9,7 +9,8 @@ match    ranking a list of paths that is already in memory: fzf --bench against 
 command  whole commands from a folder to the 50 best paths
 
 The programs take turns; the numbers are medians in milliseconds. fzf ranks by other rules, so its
-results are not compared. Environment: ROUNDS (10), THREADS ("1 4"), RIVALS_JSON (all timings).
+results are not compared. Environment: ROUNDS (10), THREADS ("1 4"), PARTS ("grep list match
+command"), RIVALS_JSON (all timings).
 """
 import json, os, re, shlex, statistics as st, subprocess, sys, tempfile, time
 
@@ -18,6 +19,7 @@ BFFF = os.path.abspath(os.environ.get("BFFF", os.path.join(HERE, "../bfff-bin"))
 RG, FZF = os.environ.get("RG", "rg"), os.environ.get("FZF", "fzf")
 ROUNDS = int(os.environ.get("ROUNDS", "10"))
 THREADS = [int(t) for t in os.environ.get("THREADS", "1 4").split()]
+PARTS = os.environ.get("PARTS", "grep list match command").split()
 CPUS = sorted(os.sched_getaffinity(0))
 WORDS = {"vscode": ["FFF_BENCH_absent", "registerSingleton", "TODO", "controller"],
          "linux": ["FFF_BENCH_absent", "netif_carrier_off", "TODO", "controller"]}
@@ -66,9 +68,9 @@ if len(CPUS) < max(THREADS): sys.exit(f"only {len(CPUS)} cores for {max(THREADS)
 with tempfile.TemporaryDirectory() as tmp:
     for corpus, _, folder in (a.partition("=") for a in sys.argv[1:]):
         folder = os.path.abspath(folder); cache = os.path.join(tmp, corpus); os.mkdir(cache)
-        run([BFFF, "grep", folder, "warm up", "--indexed"], max(THREADS), cache)
+        if "grep" in PARTS: run([BFFF, "grep", folder, "warm up", "--indexed"], max(THREADS), cache)
         for t in THREADS:
-            for word in WORDS[corpus]:
+            for word in WORDS[corpus] if "grep" in PARTS else []:
                 rg = [RG, "-F", "-S", "-n", "--column", "--no-heading", "--max-filesize", "10M", "-j", str(t), word, folder]
                 grep = [BFFF, "grep", folder, word, "--limit", "0", "--threads", str(t)]
                 found = [lines_found(run(c, t, cache)[1], folder) for c in (rg, grep, grep + ["--indexed"])]
@@ -76,15 +78,15 @@ with tempfile.TemporaryDirectory() as tmp:
                 compare(f"grep {corpus} {t}thr {word} ({len(found[0])} lines)", {
                     "rg": lambda: run(rg, t)[0], "bfff": lambda: run(grep, t)[0],
                     "bfff --indexed": lambda: run(grep + ["--indexed"], t, cache)[0]})
-            compare(f"list {corpus} {t}thr", {"rg --files": lambda: run([RG, "--files", "-j", str(t), folder], t)[0], "bfff index": lambda: run([BFFF, "index", folder], t)[0]})
+            if "list" in PARTS: compare(f"list {corpus} {t}thr", {"rg --files": lambda: run([RG, "--files", "-j", str(t), folder], t)[0], "bfff index": lambda: run([BFFF, "index", folder], t)[0]})
         paths = os.path.join(tmp, "paths"); queries = os.path.join(tmp, "query")
         with open(paths, "wb") as f: f.write(b"".join(l.split(b"\t")[0] + b"\n" for l in run([BFFF, "index", folder], 1)[1].split(b"\n") if l))
         for query in QUERIES[corpus]:
             with open(queries, "w") as f: f.write(query + "\n")
-            for t in THREADS:
+            for t in THREADS if "match" in PARTS else []:
                 compare(f"match {corpus} {t}thr {query}", {"fzf": lambda: fzf_ms(query, paths, t), "bfff page of 50": lambda: bfff_ms(folder, queries, t), "bfff all": lambda: bfff_ms(folder, queries, t, "--limit", "0")})
             t = max(THREADS); q = shlex.quote
             pipe = f"cd {q(folder)} && {q(RG)} --files -j {t} | {q(FZF)} --scheme=path --filter {q(query)} | head -50"
-            compare(f"command {corpus} {t}thr {query}", {"rg --files | fzf": lambda: run(pipe, t)[0], "bfff find": lambda: run([BFFF, "find", folder, query, "--threads", str(t)], t)[0]})
+            if "command" in PARTS: compare(f"command {corpus} {t}thr {query}", {"rg --files | fzf": lambda: run(pipe, t)[0], "bfff find": lambda: run([BFFF, "find", folder, query, "--threads", str(t)], t)[0]})
 if "RIVALS_JSON" in os.environ:
     with open(os.environ["RIVALS_JSON"], "w") as f: json.dump(timings, f)
