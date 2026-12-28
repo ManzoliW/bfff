@@ -596,3 +596,8 @@ test "grep text: backslash escapes and constraint-only queries" {
     assert std.slice.eq(Query.parse("*.ts Disposable", true).grep_text(), "Disposable")
     assert std.slice.eq(Query.parse("x?", true).grep_text(), "x?")
 }
+
+test "smart case: an uppercase letter of any alphabet makes a grep case-sensitive" {
+    for t in ["a B", "Écran", "cafÉ", "Ωmega", "Жук"] { assert any_uppercase(t) }
+    for t in ["", "ab 1_", "écran", "café ß", "ωmega", "жук", "日本語"] { assert !any_uppercase(t) }
+}

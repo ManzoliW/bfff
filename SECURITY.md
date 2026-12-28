@@ -6,7 +6,7 @@ Only the latest release gets fixes. bfff builds with Blood 0.0.25.
 
 ## Reporting a vulnerability
 
-Please report privately: on this repository's **Security** tab, choose **Report a vulnerability**. Do not open a public issue for a problem that is not fixed yet. Include the bfff version, the command line, and a way to build the folder tree that triggers the problem.
+Please report privately: on this repository's **Security** tab, choose **Report a vulnerability**. If that button is not there, open an issue that only asks for a private contact, without any details. Do not open a public issue for a problem that is not fixed yet. Include the bfff version, the command line, and a way to build the folder tree that triggers the problem.
 
 ## What counts
 

@@ -15,6 +15,7 @@ Fixed, all found by comparing with fff:
 - The user's own ignore file (git's `core.excludesFile`) is obeyed inside repositories.
 - `.rgignore` files are no longer obeyed; fff ignores them.
 - A stray or broken `.git` no longer makes a folder count as a repository, and a `.git` that is a symbolic link counts as what it leads to.
+- An uppercase letter of any alphabet makes a grep case-sensitive, not only A to Z.
 - Git's ignore rules also apply in Jujutsu workspaces that have only a `.jj`.
 
 More robust:
