@@ -1,0 +1,47 @@
+name: Benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench/**"]
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        corpus: [vscode, linux]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bench/fffref/target/release/fffref
+          key: fffref-${{ hashFiles('bench/fffref/Cargo.*', 'bench/fffref/src/**') }}
+      - name: Build both programs
+        run: |
+          bash .github/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/blood:$PATH"
+          blood pkg fetch
+          blood build -o bfff-bin
+          rustup toolchain install 1.101.0 --profile minimal
+          [ -x bench/fffref/target/release/fffref ] || cargo +1.101.0 build --release --locked --manifest-path bench/fffref/Cargo.toml
+      - run: bash bench/corpora.sh "$RUNNER_TEMP/corpora" ${{ matrix.corpus }}
+      - name: Benchmark
+        run: |
+          python3 bench/bench.py "${{ matrix.corpus }}=$RUNNER_TEMP/corpora/${{ matrix.corpus }}" | tee bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          THREADS: "1 2 4"
+          BENCH_JSON: bench.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.corpus }}
+          path: |
+            bench.md
+            bench.json

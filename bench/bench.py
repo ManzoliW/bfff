@@ -1,96 +1,171 @@
 #!/usr/bin/env python3
-"""Benchmark the Blood port (bfff) against the Rust reference harness (real fff-search).
+"""Benchmark the Blood port (bfff) against the Rust reference harness (the real fff-search).
 
-Both binaries time the same call in-process with the same method: index once, warm up,
-then N timed iterations per query; the per-query median is reported. Runs alternate between
-the two tools and are repeated ROUNDS times; the median across rounds is kept.
+    FFFREF=... BFFF=... bench/bench.py NAME=DIR ... > results.md      (NAME: vscode or linux)
 
-  FFFREF=... BFFF=... bench/bench.py NAME=DIR[:CURRENT_FILE] ... > results.md
+Both programs index the directory once and time the same call in-process: warm-up calls, then
+ITERS timed ones, of which the median counts. That is one round. Rounds alternate the order of
+the programs (fff bfff, bfff fff, ...), each round is a new pair of processes, and the reported
+time is the median of all rounds. For N threads both programs get N cores (taskset) and N
+workers (RAYON_NUM_THREADS, BLOOD_THREADS): fff's grep ignores its thread option.
+
+Before timing, every query's complete output is compared between the two programs.
+
+Environment: ROUNDS (10), ITERS (15), THREADS ("1 4"), CPUS (cores in the order to use them),
+MATCHES (1: also time grep with all matches), BENCH_JSON (where the raw data goes).
 """
-import json, os, statistics, subprocess, sys, tempfile
+import hashlib, json, math, os, platform, re, shutil, statistics as st, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FFFREF = os.environ.get("FFFREF", os.path.join(HERE, "fffref/target/release/fffref"))
+FFF = os.environ.get("FFFREF", os.path.join(HERE, "fffref/target/release/fffref"))
 BFFF = os.environ.get("BFFF", os.path.join(HERE, "../bfff-bin"))
-ROUNDS = int(os.environ.get("ROUNDS", "3"))
-FUZZY_ITERS = os.environ.get("FUZZY_ITERS", "30")
-GREP_ITERS = os.environ.get("GREP_ITERS", "15")
+ROUNDS = int(os.environ.get("ROUNDS", "10"))
+ITERS = os.environ.get("ITERS", "15")
+THREADS = [int(t) for t in os.environ.get("THREADS", "1 4").split()]
+CPUS = os.environ.get("CPUS", ",".join(map(str, sorted(os.sched_getaffinity(0))))).split(",")
+ABSENT = "FFF_BENCH_absent_f891c75d"
 
-FUZZY = {  # fff's own bench cases (fuzzy_search_bench.rs) plus typo / long / mixed-case ones
-    "vscode": [("empty", ""), ("short", "mo"), ("filename", "controller"), ("path", "src/vs/workbench"),
-               ("multipart", "workbench editor"), ("extension", "*.ts"), ("typo", "contrller"),
-               ("mixed case", "EditorService"), ("long path", "src/vs/workbench/contrib/chat")],
-    "linux": [("empty", ""), ("short", "mo"), ("filename", "controller"), ("path", "drivers/net"),
-              ("multipart", "drivers ethernet"), ("extension", "*.c"), ("typo", "contrller"),
-              ("mixed case", "Makefile"), ("long path", "drivers/net/ethernet/intel")],
+# fff's own bench cases (fuzzy_search_bench.rs) plus a typo, a mixed-case and a long path query
+FUZZY = {
+    "vscode": ["mo", "controller", "src/vs/workbench", "workbench editor", "contrller", "EditorService", "src/vs/workbench/contrib/chat"],
+    "linux": ["mo", "controller", "drivers/net", "drivers ethernet", "contrller", "Makefile", "drivers/net/ethernet/intel"],
 }
-GREP = [("case-sensitive", "Controller"), ("case-insensitive", "controller"), ("no match", "FFF_BENCH_absent_f891c75d")]
+FILTER = {"vscode": ["", "*.ts", "src/ !test"], "linux": ["", "*.c", "drivers/ !test"]}
+PAGE = ["Controller", "controller", "struct", "import ", "TODO"]
+WORKLOADS = [  # key, title, kind, queries by corpus, extra arguments
+    ("fuzzy", "Fuzzy file search", "fuzzy", FUZZY, []),
+    ("filter", "File search without fuzzy text", "fuzzy", FILTER, []),
+    ("page", "Grep, first page of 50", "grep", PAGE, []),
+    ("none", "Grep, no match (reads every file)", "grep", [ABSENT], []),
+    ("all", "Grep, all matches", "grep", ["Controller", "controller"], ["--limit", "4000000"]),
+]
+if os.environ.get("MATCHES") == "0": WORKLOADS.pop()
 
-def run(cmd, pin):
-    if pin: cmd = ["taskset", "-c", "0"] + cmd
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.returncode != 0: sys.exit(f"failed: {' '.join(cmd)}\n{p.stderr}")
+def run(tool, args, threads, text=True, ok=(0,)):
+    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(threads))
+    p = subprocess.run(["taskset", "-c", ",".join(CPUS[:threads]), tool] + args, capture_output=True, text=text, env=env)
+    if p.returncode not in ok: sys.exit(f"failed: {tool} {' '.join(args)}\n{p.stderr}")
     return p
 
-def q_lines(out):
-    return [l.split("\t") for l in out.split("\n") if l.startswith("Q\t")]
+def alternate(rounds, measure):
+    """measure(tool) for both tools in every round, in alternating order."""
+    out = {FFF: [], BFFF: []}
+    for i in range(rounds):
+        for tool in ((FFF, BFFF) if i % 2 == 0 else (BFFF, FFF)): out[tool].append(measure(tool))
+    return out[FFF], out[BFFF]
 
-def measure(kind, tool, directory, qfile, threads, extra):
-    iters = FUZZY_ITERS if kind == "fuzzy" else GREP_ITERS
-    cmd = [tool, kind, directory, "--queries", qfile, "--iters", iters, "--quiet", "--threads", str(threads)] + extra
-    rows = q_lines(run(cmd, threads == 1).stdout)
-    # fuzzy: Q query total med min   | grep: Q query matches files searched filtered med min
-    return [(r[2:-2], int(r[-2])) for r in rows]
+def times(tool, kind, directory, qfile, threads, extra):
+    out = run(tool, [kind, directory, "--queries", qfile, "--iters", ITERS, "--quiet", "--threads", str(threads)] + extra, threads).stdout
+    return [int(l.split("\t")[-2]) / 1e6 for l in out.split("\n") if l.startswith("Q\t")]
 
-def bench_set(kind, directory, queries, threads, extra):
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-        f.write("\n".join(q for _, q in queries) + "\n"); qfile = f.name
-    acc = {"rust": [], "blood": []}
-    for _ in range(ROUNDS):
-        for name, tool in (("rust", FFFREF), ("blood", BFFF)):
-            acc[name].append(measure(kind, tool, directory, qfile, threads, extra))
-    os.unlink(qfile)
-    out = []
-    for i, (label, q) in enumerate(queries):
-        counts = {n: acc[n][0][i][0] for n in acc}
-        if counts["rust"] != counts["blood"]: sys.exit(f"result mismatch for {q!r}: {counts}")
-        med = {n: statistics.median(r[i][1] for r in acc[n]) for n in acc}
-        out.append({"label": label, "query": q, "counts": counts["rust"], "rust_ns": med["rust"], "blood_ns": med["blood"]})
-    return out
+def summary(a, b):
+    """a, b: rounds x queries. Per query: the median over the rounds."""
+    fa, fb = [st.median(c) for c in zip(*a)], [st.median(c) for c in zip(*b)]
+    rounds = sorted(sum(x) / sum(y) for x, y in zip(a, b))
+    q = st.quantiles(rounds, n=4) if len(rounds) > 1 else [rounds[0]] * 3
+    ratios = [x / y for x, y in zip(fa, fb)]
+    return {"fff": sum(fa), "bfff": sum(fb), "ratio": sum(fa) / sum(fb), "geomean": math.exp(st.mean(map(math.log, ratios))),
+            "lo": q[0], "hi": q[2], "per_query": [list(t) for t in zip(fa, fb, ratios)]}
 
-def bench_index(directory):
-    res = {}
-    for name, tool in (("rust", FFFREF), ("blood", BFFF)):
-        vals = []
-        for _ in range(7):
-            err = run([tool, "index", directory], False).stderr
-            vals.append(int(err.strip().split("\n")[-1].split("\t")[1]))
-        res[name] = statistics.median(vals)
-    return res
+def workload(corpus, directory, threads, w, tools=None):
+    key, _, kind, queries, extra = w
+    queries = queries[corpus] if isinstance(queries, dict) else queries
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f: f.write("\n".join(queries) + "\n")
+    outs = {t: re.sub(rb"(?m)^(Q\t.*)\t\d+\t\d+$", rb"\1", run(t, [kind, directory, "--queries", f.name, "--threads", str(threads)] + extra, threads, False).stdout) for t in (FFF, BFFF)}
+    if outs[FFF] != outs[BFFF] or not outs[FFF]: sys.exit(f"different results: {corpus} {key} {threads} thread(s)")
+    r = summary(*alternate(ROUNDS, lambda t: times(t, kind, directory, f.name, threads, extra)))
+    os.unlink(f.name)
+    r.update(queries=queries, threads=threads, output_sha256=hashlib.sha256(outs[FFF]).hexdigest())
+    return r
 
-def ms(ns): return f"{ns / 1e6:.2f}"
+def index_build(directory, threads, fff_args=[]):
+    one = lambda t: [int(run(t, ["index", directory] + (fff_args if t == FFF else []), threads).stderr.strip().split("\n")[-1].split("\t")[1]) / 1e6]
+    return dict(summary(*alternate(max(ROUNDS, 11), one)), threads=threads)
 
-results = {}
+def one_shot(directory, threads, args):
+    """A whole process: start, index, search once, print."""
+    def one(tool):
+        t0 = time.perf_counter(); run(tool, args(tool), threads, ok=(0, 1)); return [(time.perf_counter() - t0) * 1e3]
+    return dict(summary(*alternate(max(ROUNDS, 11), one)), threads=threads)
+
+def peak_mb(tool, args, threads):
+    """VmHWM, read until the process ends. (ru_maxrss would include this script's own memory.)"""
+    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(threads))
+    p = subprocess.Popen([tool] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    peak = 0
+    while p.poll() is None:
+        with open(f"/proc/{p.pid}/status") as f: found = re.search(r"VmHWM:\s+(\d+)", f.read())
+        if found: peak = max(peak, int(found[1]))
+        time.sleep(0.0003)
+    return peak / 1024
+
+def stripped_mb(path):
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "x"); subprocess.run(["strip", "-o", out, path], check=True); return os.path.getsize(out) / 1e6
+
+def first_line(*cmd):
+    try: return subprocess.run(cmd, capture_output=True, text=True).stdout.strip().split("\n")[0]
+    except OSError: return "?"
+
+def product_mode(corpus, directory, threads):
+    """fff as its plugin and MCP server run it, with the content index on."""
+    words = [ABSENT, "registerSingleton" if corpus == "vscode" else "netif_carrier_off", "Controller"]
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f: f.write("\n".join(words) + "\n")
+    more = lambda t: ["--product"] if t == FFF else []
+    r = summary(*alternate(ROUNDS, lambda t: times(t, "grep", directory, f.name, threads, more(t))))
+    one = lambda t: [int(run(t, ["index", directory] + more(t), threads).stderr.strip().split("\n")[-1].split("\t")[1]) / 1e6]
+    r.update(queries=words, threads=threads, index=summary(*alternate(5, one)))
+    os.unlink(f.name)
+    return r
+
+def ms(x): return f"{x:.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}" if x >= 0.1 else f"{x:.3f}"
+def row(name, r): return f"| {name} | {r['threads']} | {ms(r['fff'])} | {ms(r['bfff'])} | **{r['ratio']:.2f}x** | {r['lo']:.2f} – {r['hi']:.2f} |"
+
+cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine())
+data = {"cpu": cpu, "cpus": os.cpu_count(), "kernel": platform.release(), "lanes": first_line(BFFF, "lanes"),
+        "blood": first_line("blood", "--version"), "rustc": first_line("rustc", "-V"), "rounds": ROUNDS, "iters": int(ITERS), "corpora": {}}
+print(f"{cpu}, {os.cpu_count()} CPUs, Linux {data['kernel']}, SIMD layout {data['lanes']}. {data['blood']}, {data['rustc']}. "
+      f"{ROUNDS} rounds of {ITERS} timed calls.\n\nTimes are milliseconds, summed over the queries of a workload. "
+      "\"Speed\" is fff's time divided by bfff's; above 1x, bfff is faster. The last column holds the middle half of the rounds.\n")
 for spec in sys.argv[1:]:
-    name, rest = spec.split("=", 1)
-    directory, _, current = rest.partition(":")
-    r = results[name] = {"dir": directory, "current": current, "sets": []}
-    r["index"] = bench_index(directory)
-    for threads in (1, 2):
-        r["sets"].append(("fuzzy", threads, "no current file", bench_set("fuzzy", directory, FUZZY[name], threads, [])))
-        r["sets"].append(("fuzzy", threads, "with current file", bench_set("fuzzy", directory, FUZZY[name], threads, ["--current", current])))
-        r["sets"].append(("grep", threads, "first page (limit 50)", bench_set("grep", directory, GREP, threads, ["--limit", "50"])))
-        r["sets"].append(("grep", threads, "all matches (no page limit)", bench_set("grep", directory, GREP[:2], threads, ["--limit", "1000000000"])))
-
-json.dump(results, open(os.environ.get("BENCH_JSON", os.path.join(HERE, "results", "bench.json")), "w"), indent=1)
-for name, r in results.items():
-    print(f"## {name}\n")
-    print(f"Index build (median of 7, warm page cache): fff {ms(r['index']['rust'])} ms, bfff {ms(r['index']['blood'])} ms\n")
-    for kind, threads, variant, rows in r["sets"]:
-        print(f"### {kind}, {threads} thread{'s' if threads > 1 else ''}, {variant}\n")
-        print("| case | query | results | fff (Rust) ms | bfff (Blood) ms | Blood / Rust |")
-        print("|---|---|---:|---:|---:|---:|")
-        for x in rows:
-            print(f"| {x['label']} | `{x['query']}` | {x['counts'][0]} | {ms(x['rust_ns'])} | {ms(x['blood_ns'])} | {x['blood_ns'] / x['rust_ns']:.2f}x |")
-        tr = sum(x["rust_ns"] for x in rows); tb = sum(x["blood_ns"] for x in rows)
-        print(f"| **total** | | | **{ms(tr)}** | **{ms(tb)}** | **{tb / tr:.2f}x** |\n")
+    corpus, directory = spec.split("=", 1)
+    d = data["corpora"][corpus] = {}
+    head = "| | threads | fff | bfff | speed | middle half |\n|---|---:|---:|---:|---:|---|"
+    print(f"## {corpus}\n\n{head}")
+    d["index"] = [index_build(directory, t) for t in THREADS]
+    for r in d["index"]: print(row("Index build", r))
+    d["index_all_cores"] = [index_build(directory, t, ["--all-cores"]) for t in THREADS if t > 1]
+    for r in d["index_all_cores"]: print(row("Index build, fff told to use every core", r))
+    for w in WORKLOADS:
+        d[w[0]] = [workload(corpus, directory, t, w) for t in THREADS]
+        for r in d[w[0]]: print(row(w[1], r), flush=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f: f.write("controller\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as g: g.write(ABSENT + "\n")
+    d["find_process"] = [one_shot(directory, t, lambda tool: ["fuzzy", directory, "--queries", f.name, "--threads", str(t)]) for t in THREADS]
+    for r in d["find_process"]: print(row("Whole process: index and one file search", r))
+    d["grep_process"] = [one_shot(directory, t, lambda tool: ["grep", directory, ABSENT] if tool == BFFF else ["grep", directory, "--queries", g.name]) for t in THREADS]
+    for r in d["grep_process"]: print(row("Whole process: index and one grep of every file", r))
+    mem = {n: st.median(peak_mb(t, ["fuzzy", directory, "--queries", f.name, "--threads", str(THREADS[-1])], THREADS[-1]) for _ in range(5)) for n, t in (("fff", FFF), ("bfff", BFFF))}
+    d["peak_mb"] = mem
+    print(f"\nPeak memory of a process that indexes and runs one file search ({THREADS[-1]} threads): fff {mem['fff']:.1f} MB, bfff {mem['bfff']:.1f} MB.\n")
+    os.unlink(f.name); os.unlink(g.name)
+    print("### Every query\n\n| workload | query | threads | fff | bfff | speed |\n|---|---|---:|---:|---:|---:|")
+    for w in WORKLOADS:
+        for r in d[w[0]]:
+            for q, (a, b, x) in zip(r["queries"], r["per_query"]): print(f"| {w[1]} | `{q or ' '}` | {r['threads']} | {ms(a)} | {ms(b)} | {x:.2f}x |")
+    p = d["product"] = product_mode(corpus, directory, THREADS[-1])
+    print(f"\n### Against fff with its content index\n\nfff's Neovim plugin and MCP server build a bigram index of all file contents at startup, which bfff does not have. "
+          f"Time until ready ({p['threads']} threads): fff {ms(p['index']['fff'])}, bfff {ms(p['index']['bfff'])}. First page of 50:\n\n| query | fff | bfff | speed |\n|---|---:|---:|---:|")
+    for q, (a, b, x) in zip(p["queries"], p["per_query"]): print(f"| `{q}` | {ms(a)} | {ms(b)} | {x:.2f}x |")
+    print(flush=True)
+data["binary_mb"] = {"fff": stripped_mb(FFF), "bfff": stripped_mb(BFFF)}
+print(f"Binary size, stripped: bfff {data['binary_mb']['bfff']:.2f} MB; the reference harness {data['binary_mb']['fff']:.1f} MB, "
+      "which includes libraries for features bfff does not have (libgit2, LMDB, the file watcher).\n")
+# the same program against itself, to show how much of a difference is noise
+corpus, directory = sys.argv[1].split("=", 1)
+FFF = os.path.join(tempfile.mkdtemp(), "bfff-copy")
+shutil.copy(BFFF, FFF)
+noise = [workload(corpus, directory, t, w) for w in WORKLOADS[:4] for t in THREADS]
+data["noise"] = [n["ratio"] for n in noise]
+print("Noise: bfff against a copy of itself, same procedure: " + ", ".join(f"{n:.2f}x" for n in data["noise"]) + ".")
+json.dump(data, open(os.environ.get("BENCH_JSON", os.path.join(HERE, "results", "bench.json")), "w"), indent=1)

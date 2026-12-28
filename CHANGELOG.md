@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.2.0 - 2026-12-28
+
+Faster:
+
+- File search ranks only the files that can still reach the page. A bit-parallel scan of eight paths at a time gives each path an upper bound on its score, and most paths never reach Smith-Waterman.
+- The index is built in parallel by workers that share folders.
+- Grep tests three rare bytes of the pattern at once, reuses its buffers, and searches files in parallel without waiting between batches. A page that fills up after a few files no longer wakes the other threads.
+- Folder and text filters (`src/`, `!test`) compare 32 positions at a time.
+
+Fixed, all found by comparing with fff:
+
+- Scores follow the SIMD layout that fff picks on the same CPU. 0.1.0 always used the AVX-512 layout, so on other CPUs some scores differed from fff's.
+- The user's own ignore file (git's `core.excludesFile`) is obeyed inside repositories.
+- `.rgignore` files are no longer obeyed; fff ignores them.
+- A stray or broken `.git` no longer makes a folder count as a repository.
+
+More robust:
+
+- `find` and `grep` print control characters in names and lines as `\xNN`.
+- A huge sparse `.blp` file no longer exhausts memory, and a named pipe cannot block a search.
+- Files and folders that cannot be read are reported.
+- Extreme `--limit` values work.
+- The package declares its capabilities, so the compiler refuses network and process access in its code.
+
+Other: CI runs the complete comparison with fff, `bench/fuzz_index.py` compares the index on random folder trees, and `bench/bench.py` alternates the programs and reports the spread.
+
+## 0.1.0 - 2026-12-28
+
+First release: fff's file index, fuzzy search and plain-text grep, ported from fff `a43001f` and neo_frizbee 0.13.3.
