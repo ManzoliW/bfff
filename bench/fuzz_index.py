@@ -2,7 +2,7 @@
 """Compare the port's file index with fff's on random folder trees.
 
 The trees have nested ignore files, repositories (plain, nested, linked worktrees, submodules,
-broken ones), the user's own ignore file in every place git's configuration can name, hidden
+broken ones, Jujutsu workspaces), the user's own ignore file in every place git's configuration can name, hidden
 files, links and binary names; the current directory and the thread count vary.
 
     bench/fuzz_index.py FFFREF BFFF [SEED [COUNT]]
@@ -28,12 +28,16 @@ def fill(d, depth):
             if not os.path.lexists(p): os.mkdir(p); fill(p, depth + 1)
 def repo(d):
     g = os.path.join(d, ".git"); how = rng.random()
-    if how < 0.12: os.mkdir(g); return  # not a repository
+    if how < 0.06: os.mkdir(g); return  # not a repository
+    if how < 0.12: os.mkdir(os.path.join(d, ".jj")); return  # a Jujutsu workspace
     if how < 0.18: open(g, "w").write(rng.choice(["", "gitdir: ../nowhere\n", "junk"])); return
-    link = how < 0.35; module = how < 0.26  # .git is a file: a submodule or a linked worktree
+    if how < 0.24: os.symlink(rng.choice(["nowhere", "../home", "a"]), g); return  # leads to no repository
+    aside = how > 0.92  # .git is a link to the repository
+    link = how < 0.42; module = how < 0.33  # .git is a file: a submodule or a linked worktree
     if link:
         real = os.path.join(home, "gits", str(rng.random())); g = real
         if not module: g = real + "/main/.git"
+    if aside: real = os.path.join(home, "gits", str(rng.random())); os.makedirs(real); os.symlink(real, g)
     for p in ("info", "objects/pack", "objects/info", "refs/heads", "refs/tags"): os.makedirs(os.path.join(g, p))
     open(os.path.join(g, "HEAD"), "w").write("ref: refs/heads/main\n")
     open(os.path.join(g, "config"), "w").write("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" + ("\tworktree = " + d + "\n" if link and module else ""))

@@ -14,7 +14,8 @@ Fixed, all found by comparing with fff:
 - Scores follow the SIMD layout that fff picks on the same CPU. 0.1.0 always used the AVX-512 layout, so on other CPUs some scores differed from fff's.
 - The user's own ignore file (git's `core.excludesFile`) is obeyed inside repositories.
 - `.rgignore` files are no longer obeyed; fff ignores them.
-- A stray or broken `.git` no longer makes a folder count as a repository.
+- A stray or broken `.git` no longer makes a folder count as a repository, and a `.git` that is a symbolic link counts as what it leads to.
+- Git's ignore rules also apply in Jujutsu workspaces that have only a `.jj`.
 
 More robust:
 
