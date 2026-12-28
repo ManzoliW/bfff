@@ -287,7 +287,7 @@ Known deviations inside the ported area:
 - `main.blood` - Command line.
 - `bfff_tests.blood` - Unit tests (fff's and frizbee's own expectations where they apply).
 - `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, results.
-- `assets/` - Logo.
+- `assets/` - Logo and social preview image.
 
 ## Contributing
 
