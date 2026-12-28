@@ -8,7 +8,7 @@ Faster listing of files. Measured on one laptop, with the sources of VS Code and
 
 - The index builds 1.4x as fast as in 0.3.1 with 1 thread, and 1.6–2.2x with 4. Folders are listed with direct system calls into buffers that are used again, and files are looked up relative to their open folder.
 - `bfff find` is 2.0–3.6x as fast. It no longer asks the system for the size and time of every file, only for those of the files that tie for a place on the page. When thousands tie, it is 1.2–1.4x as fast.
-- `rg --files | fzf` now takes 3.1–4.9x as long as `bfff find` on the laptop. The server, where 0.3.1 lost by up to 1.9x, has not measured the new version yet.
+- `rg --files | fzf` now takes 3.1–4.9x as long as `bfff find` on the laptop. On a server, measured after the release, it takes 1.9–2.9x as long; 0.3.1 lost there by up to 1.9x.
 - Searching an index that is already in memory is as fast as before, and memory use is the same or slightly lower.
 
 Fixed, all compared with fff:
