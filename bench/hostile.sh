@@ -65,7 +65,7 @@ expect "100 KB query" 1 "3 files indexed" find t "$(head -c 100000 /dev/zero | t
 
 # a saved content index (bench/fuzz_saved.py damages them in more ways)
 export XDG_CACHE_HOME=$work/cache
-tree; printf '\x7fELF\0\0 needle\n' > t/prog; expect "a binary file without an extension, with an index" 0 "2 matching lines in 2 files" grep t needle --indexed
+tree; printf '\x7fELF\0\0 needle\n' > t/prog; XDG_CACHE_HOME=$work/cache2 expect "a binary file without an extension, with an index" 0 "2 matching lines in 2 files" grep t needle --indexed
 tree; expect "a new index" 0 "indexed the contents" grep t needle --indexed
 expect "a saved index" 0 "$both" grep t needle --indexed
 printf 'needle \033[2J\n' > t/a.txt; expect "a changed file" 0 'needle \x1B[2J' grep t needle --indexed
