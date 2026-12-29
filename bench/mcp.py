@@ -3,7 +3,7 @@ and that the tools find the same as the command line.
 
 usage: mcp.py BFFF [DIR]    DIR: a folder to compare on, besides the small one made here
 """
-import json, os, random, subprocess, sys, tempfile
+import json, os, random, subprocess, sys, tempfile, threading, time
 
 NEW = "2026-07-28"
 OLD = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -310,6 +310,34 @@ def garbage(program, d, seed):
     s.end()
 
 
+def shrinking_file(program):
+    """Another program keeps emptying and rewriting a large file. Reading it through a memory map
+    would end the server with a bus error."""
+    with tempfile.TemporaryDirectory() as d:
+        text = b"a line of text\n" * 500_000 + b"needle\n"
+        fd = os.open(os.path.join(d, "large.txt"), os.O_CREAT | os.O_WRONLY)
+        os.pwrite(fd, text, 0)
+        stop = threading.Event()
+
+        def rewrite():
+            while not stop.is_set():
+                os.ftruncate(fd, 0)
+                os.pwrite(fd, text, 0)
+
+        s = Server(program, d)
+        s.greet()
+        writer = threading.Thread(target=rewrite, daemon=True)
+        writer.start()
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            check(not s.call("grep", pattern="absent")[2], "a grep while a file shrinks")
+        stop.set()
+        writer.join()
+        check(s.call("grep", pattern="needle")[0] == "large.txt\n500001: needle\n", "a grep afterwards")
+        s.end()
+        os.close(fd)
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory() as d:
@@ -320,6 +348,7 @@ def main():
         results(program, d)
         for seed in range(3):
             garbage(program, d, seed)
+        shrinking_file(program)
         s = Server(program, cwd=d)
         s.greet()
         check("client.ts" in s.call("find_files", query="client")[0], "the current folder is the default")
