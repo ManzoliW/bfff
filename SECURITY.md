@@ -14,7 +14,8 @@ bfff reads folder trees, files and queries it does not control. These are in sco
 
 - a crash (a Blood trap, exit code 101, or a signal), a hang, or memory use out of proportion to the input
 - printing contents of files outside the folder given on the command line, or reading any there other than ignore files and git's own files
-- output of `find` or `grep` that forges result lines or controls the terminal
+- output of `find`, `grep` or the tools of `bfff mcp` that forges result lines or controls the terminal
+- a message to `bfff mcp` that makes a tool read outside its folder, or write anything
 - wrong or missing results caused by hostile names or contents
 
 Out of scope: slow searches on very large trees; the programs in `bench/`, and the `index`, `fuzzy`, `frizbee` and `grep --queries` commands that exist for them, whose output is raw; bugs in Blood or its `walk` package (report those to Blood).
@@ -29,12 +30,14 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 - Files and folders that cannot be read are counted and reported, not skipped silently.
 - `grep --indexed` writes one file per searched folder to `~/.cache/bfff` (or `$XDG_CACHE_HOME/bfff`) and nothing anywhere else. The index tells which three-byte sequences a file may contain, so it is as private as the files: only the user can read it (folder 0700, file 0600). It is written to a temporary file, flushed and renamed.
 - A saved index that is cut off, belongs to another folder or has the wrong form is built again. It is believed only for files whose path, size, inode, modification time and change time are the same as when it was built, and never for files that had changed less than two seconds before. `bench/fuzz_saved.py` tries to break this.
+- `bfff mcp` only has tools that read, and no argument of theirs names a file to open: they search the folder the server was started for. What the server says about a result (how many lines, whether there are more) is a separate text, so that no file can fake it. Messages are limited to 4 MiB and to the nesting depth of Blood's JSON parser, and queries to 1,000 bytes. `bench/mcp.py` tests this in CI, with 9,000 damaged messages among other things.
 - `bench/hostile.sh` runs bfff on trees, files and queries made to crash, hang or mislead it, and CI runs that script on every change.
 
 ## Limits you should know
 
 - Blood is pre-alpha. Its own policy says that the ownership checker "is early pre-alpha and still accepts some unsafe programs". bfff has no `unsafe` code and no native code of its own, but that is not a proof of memory safety.
-- To list folders fast, bfff calls the operating system directly, through `std.os.Libc` from Blood's standard library. The compiler still refuses code in bfff that starts a process or uses `std.sys.Net`, but it can no longer rule out a network connection made through `std.os.Libc`. Up to 0.3.1 it could. bfff makes none: only `index.blood` and `main.blood` can reach `std.os.Libc`, and they use it to open, list and look up folders and files.
+- To list folders fast, bfff calls the operating system directly, through `std.os.Libc` from Blood's standard library. The compiler still refuses code in bfff that starts a process or uses `std.sys.Net`, but it can no longer rule out a network connection made through `std.os.Libc`. Up to 0.3.1 it could. bfff makes none: only `index.blood`, `main.blood` and `mcp.blood` can reach `std.os.Libc`, and they use it to open, list and look up folders and files.
+- `bfff mcp` hands an AI agent whatever the files contain, including text written to mislead it. The agent's client has to treat results as data. Files that git ignores are left out, but only inside a git repository, and a secret in any other file can turn up in a result.
 - bfff is not a sandbox. Its one dependency, Blood's `walk`, has file-system and environment access and is allowed to call native code (for a macOS system call that Linux builds do not use).
 - An index out of range or an integer overflow stops the program with exit code 101 instead of corrupting memory. If input can trigger that, it is a bug: please report it.
 - A saved index can miss a change that the file system does not record. That can happen when a program keeps writing to a file through a memory map, or on file systems without reliable change times. Git has the same limit. Without `--indexed` every file is read.

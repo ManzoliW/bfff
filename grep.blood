@@ -551,13 +551,10 @@ pub fn any_uppercase(text: [u8]) -> bool {
     false
 }
 
+/// Every byte of `text` stands for itself.
 priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Constraint>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
     let res = GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: ix.count(), unsupported: "" }
     if text.len() == 0 { return res }
-    if has_newline_escape(text) {
-        res.unsupported = "multi-line patterns are not ported"
-        return res
-    }
     let finder = Finder.new(text, !any_uppercase(text))
     // prefilter: text files within the size limit that pass the constraints, most recently
     // modified first (frecency is not ported, so mtime is the whole ranking)
@@ -713,6 +710,9 @@ pub fn grep(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut re
         return GrepResult { lines: GrepLines.new(), pattern_len: 0, files_with_matches: 0, searched: 0, filtered: 0, unsupported: bad }
     }
     let text = q.grep_text()
+    if has_newline_escape(text) {
+        return GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: ix.count(), unsupported: "multi-line patterns are not ported" }
+    }
     let res = grep_literal(ix, mut cache, text, q.constraints, o, mut reader)
     // a constrained search that scanned everything and found nothing retries the raw query
     // as one literal (fff: tokens like `!=` may have been swallowed as constraints)
@@ -724,6 +724,7 @@ pub fn grep(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut re
     while b > a && is_space(raw[b - 1]) { b -= 1 }
     if a == b { return res }
     let lit = strip_leading_backslash(raw[a..b])
+    if has_newline_escape(lit) { return res }
     let none: Vec<Constraint> = []
     let fallback = grep_literal(ix, mut cache, lit, none, o, mut reader)
     if fallback.lines.matches.len() == 0 { res } else { fallback }

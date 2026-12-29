@@ -5,13 +5,14 @@ namespace bfff
 // so both implementations can be diffed and timed with the same script.
 
 /// The same as in `package.blood`; CI compares them.
-const VERSION: str = "0.4.0"
+const VERSION: str = "0.5.0"
 
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood
 
   bfff find DIR QUERY   [--limit N] [--current FILE] [--threads N]
   bfff grep DIR PATTERN [--limit N] [--threads N] [--indexed]
+  bfff mcp [DIR]        [--indexed] [--threads N]
   bfff index DIR [--content-index]
   bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet] [--listed]
   bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--content-index | --indexed]
@@ -23,6 +24,7 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
 file it is in, and shows at most 200 lines per file unless the limit is 0.
 --indexed keeps an index of the files' contents in the user's cache folder (~/.cache/bfff) and
 reads only the files that can match or have changed since. The results are the same.
+mcp serves find and grep for DIR, by default the current folder, to an AI agent on stdin/stdout.
 Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2: fff's fuzzy scores depend on
 the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
 """
@@ -56,6 +58,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc,
         std.sys.Stdio.write_out(line)?
         return 0
     }
+    if args.len() > 0 && args[0] == "mcp" { return mcp_cmd(args)? }
     if args.len() < 2 {
         std.sys.Stdio.eprintln(USAGE)
         return 2
