@@ -118,6 +118,8 @@ blood build --pgo use=/tmp/pgo/merged.profdata -o bfff-bin
 claude mcp add bfff -- /path/to/bfff mcp
 ```
 
+On Windows, with bfff and the project in WSL: `claude mcp add bfff -- wsl -- /path/to/bfff mcp /path/to/project` (in PowerShell, put the first `--` in quotes).
+
 For clients with a configuration file:
 
 ```json
@@ -127,17 +129,18 @@ For clients with a configuration file:
 | Tool | Arguments | Answer |
 |---|---|---|
 | `find_files` | `query` with the [constraints](#constraints) above, `limit` (20, at most 200), `offset` | Paths, best match first |
-| `grep` | `pattern`, always taken literally; `filter`: constraints, or words that have to be in the path; `limit` (50, at most 200), `offset` | Matching lines with their numbers, grouped by file, newest files first. Lines over 200 bytes are cut around the match |
+| `grep` | `pattern`, always taken literally; `filter`: constraints, or words that have to be in the path; `context`: lines before and after each match, and `after`: lines after it (0, at most 50); `limit` (50, at most 200), `offset` | Matching lines with their numbers (`12: `), grouped by file, newest files first, and the lines around them (`13- `). Lines over 200 bytes are cut, around the match if they have one. An answer ends after about 30 KB and says where the next one starts |
 
 The texts can have up to 1,000 bytes.
 
-- **Results are never out of date.** Every call lists the folder again. On the laptop below, with VS Code's 21,933 files, `find_files` answers in 8 ms and `grep` in 13–41 ms.
+- **Results are never out of date.** Every call lists the folder again. On the laptop below, with VS Code's 21,933 files, `find_files` answers in 8 ms and `grep` in 10–55 ms, with or without the lines around a match. The slowest is a pattern with capital letters that is not found: bfff then looks whether it is there in lower case, and says so.
+- **Lines around a match save opening files.** We asked Claude Code (Sonnet 5.6) four questions about small functions and their callers in VS Code's sources, twice each, with and without `context` and `after`. It opened files 7 times instead of 44 and took 108 seconds instead of 150. One question, about 13 places in 12 files, makes up most of that; for the other three it was 4 times instead of 12, and 51 seconds instead of 64. For questions about whole classes it opened the file either way.
 - **Nothing runs between calls**: no watcher, no index to refresh. The process then holds about 20 MB.
 - **The tools only read**, and only files below the folder. bfff makes no network connections. [`SECURITY.md`](./SECURITY.md) has the details.
 - `--indexed` works as [for `grep`](#search-contents): a search that finds nothing took 18 ms instead of 41, and the process held up to 34 MB.
 - It speaks MCP 2026-07-28 and the four versions before it, over stdin and stdout.
 
-fff's own MCP server can do more: regular expressions, lines around a match, declarations, and ranking by git status and recent use.
+fff's own MCP server can do more: regular expressions, declarations, and ranking by git status and recent use.
 
 </details>
 

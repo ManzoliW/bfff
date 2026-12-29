@@ -5,7 +5,7 @@ namespace bfff
 // so both implementations can be diffed and timed with the same script.
 
 /// The same as in `package.blood`; CI compares them.
-const VERSION: str = "0.5.1"
+const VERSION: str = "0.6.0"
 
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood

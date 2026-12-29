@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 - 2026-12-29
+
+New in `bfff mcp`:
+
+- **`grep` can show the lines around a match**: `context` for lines before and after it, `after` for lines after it only, as for a function found by its declaration. Matches close to each other share their lines. If a file changes during the search, its matches come without them, and the answer says so.
+- An answer of `grep` ends after about 30 KB, at a match, and says where the next one starts.
+- When `grep` finds nothing, it says if the capital letters in the pattern are the reason, or that no path fits the whole filter. Both happened to Claude when we tried the server in Claude Code.
+
 ## 0.5.1 - 2026-12-29
 
 Fixed:
