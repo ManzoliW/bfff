@@ -4,7 +4,7 @@
 
 Fixed:
 
-- **`bfff mcp` and `bfff grep` could crash when another program shortened a file of 256 KiB or more while they searched it.** They mapped such files into memory, which ends in a bus error. Now they read them, in pieces of 256 KiB. That is as fast as before and needs less memory: 14 MB instead of 25 for a search of all Linux sources with 4 threads. Only listing every match (`--limit 0`) takes 3–15% longer.
+- **`bfff mcp` and `bfff grep` could crash when another program shortened a file of 256 KiB or more while they searched it.** They mapped such files into memory, which ends in a bus error. Now they read them, in pieces of 256 KiB. That is as fast as before and needs less memory: 14 MB instead of 25 for a search of all Linux sources with 4 threads. Only listing every match (`--limit 0`) takes 3–20% longer.
 - **`grep` showed lines of binary files that it did not know by their extension**, such as compiled programs. A file with a NUL byte is now left out, as in fff.
 
 Corrected: **the README overstated how much faster bfff builds its index.** It compared with fff built from source with default options, but fff's releases use another folder walker, which is faster. Against the released library, bfff builds the index at 1.8–2.4x its speed on the same 4 cores, not 2.6–3.7x, and at 1.2–1.6x with the same number of threads. [`bench/released.py`](./bench/released.py) measures it. File search and grep do not depend on the walker.
