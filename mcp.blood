@@ -26,9 +26,13 @@ priv const MAX_OFFSET: u64 = 100_000
 priv const MAX_TEXT: u64 = 1000
 /// Longer lines are cut to about this many bytes around the match.
 priv const MAX_LINE_SHOWN: u64 = 200
+/// Lines before and after each match.
+priv const MAX_CONTEXT: u64 = 50
+/// No further match is added to an answer of this many bytes.
+priv const MAX_ANSWER: u64 = 30_000
 
 /// A model reads all of this in every session, so it is short.
-priv const TOOLS: str = r#"[{"name":"find_files","title":"Find files","description":"Find files by name or path, best match first. The search is fuzzy: letters may be missing or wrong. Files that git ignores are left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Parts of the name or path, for example `usrcontroler` or `net client`. Can be narrowed down in the same string with `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path) and `!test` (not in the path). No other globs. Empty: the files changed last."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"20 by default"},"offset":{"type":"integer","minimum":0,"description":"how many results to skip, for the next page"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"grep","title":"Search in files","description":"Find the lines that contain a text, in the files changed last first. The text is taken literally, it is not a regular expression. Without capital letters in it, case is ignored. Files that git ignores and binary files are left out.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"the text, within one line"},"filter":{"type":"string","description":"Which files to search, by default all. Separated by spaces: `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path), `client` (in the path), `!test` (not in the path). No other globs."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"how many lines, 50 by default"},"offset":{"type":"integer","minimum":0,"description":"how many lines to skip, for the next page"}},"required":["pattern"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+priv const TOOLS: str = r#"[{"name":"find_files","title":"Find files","description":"Find files by name or path, best match first. The search is fuzzy: letters may be missing or wrong. Files that git ignores are left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Parts of the name or path, for example `usrcontroler` or `net client`. Can be narrowed down in the same string with `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path) and `!test` (not in the path). No other globs. Empty: the files changed last."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"20 by default"},"offset":{"type":"integer","minimum":0,"description":"how many results to skip, for the next page"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"grep","title":"Search in files","description":"Find the lines that contain a text, in the files changed last first. The text is taken literally, it is not a regular expression. Without capital letters in it, case is ignored. Files that git ignores and binary files are left out.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"the text, within one line"},"filter":{"type":"string","description":"Which files to search, by default all. Separated by spaces, and a path has to fit all of them: `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path), `client` (in the path), `!test` (not in the path). No other globs."},"context":{"type":"integer","minimum":0,"maximum":50,"description":"how many lines to show before and after each match, 0 by default"},"after":{"type":"integer","minimum":0,"maximum":50,"description":"how many lines to show after each match, by default as many as `context`. Alone it shows, for example, a function from its declaration on."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"how many matching lines, 50 by default"},"offset":{"type":"integer","minimum":0,"description":"how many matching lines to skip, for the next page"}},"required":["pattern"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
 
 /// What is wrong with a call, in words that help the model to repair it.
 priv struct BadCall { msg: str }
@@ -321,7 +325,7 @@ priv fn mcp_find(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
 }
 
 priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { BadCall, std.sys.IoError } {
-    check_names(args, ["pattern", "filter", "limit", "offset"])?
+    check_names(args, ["pattern", "filter", "context", "after", "limit", "offset"])?
     let pattern = text_arg(args, "pattern", true)?
     if pattern.len() == 0 { fail BadCall { msg: "`pattern` is empty" } }
     if pattern.contains("\n") { fail BadCall { msg: "`pattern` has to be within one line" } }
@@ -331,6 +335,9 @@ priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     for i in 0..q.parts.len() {
         if i + 1 < q.parts.len() { q.constraints.push(Constraint { kind: .Text, text: q.parts[i].clone(), negate: false }) }
     }
+    let before = count_arg(args, "context", 0, 0, MAX_CONTEXT)?
+    let after = count_arg(args, "after", before, 0, MAX_CONTEXT)?
+    let context = before > 0 || after > 0
     let limit = count_arg(args, "limit", 50, 1, MAX_RESULTS)?
     let offset = count_arg(args, "offset", 0, 0, MAX_OFFSET)?
 
@@ -342,38 +349,129 @@ priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     // one more, to know whether there is a next page
     let o = GrepOptions { page_limit: offset + limit + 1, max_matches_per_file: 0, threads: thread_count(s.flags) }
     let r = grep_literal(ix, mut cache, pattern, q.constraints, o, mut reader)
+    let hint = ""
+    if r.unsupported.len() == 0 && r.lines.matches.len() == 0 {
+        if r.filtered == 0 && q.constraints.len() > 0 {
+            hint = " No path fits the whole filter: every folder and word in it has to be in the path, only extensions are alternatives."
+        } else if any_uppercase(pattern) {
+            let small = std.bytes.Bytes.new()
+            small.push_str(pattern)
+            let n = small.len()
+            lower_all(mut small.slice_mut(0, n))
+            // capital letters of other alphabets would still be there
+            if !any_uppercase(small) && grep_literal(ix, mut cache, small, q.constraints, GrepOptions { page_limit: 1, threads: o.threads }, mut reader).lines.matches.len() > 0 {
+                hint = " Some do when case is ignored: write the pattern without capital letters."
+            }
+        }
+    }
     ContentCache.close(move cache)
     if r.unsupported.len() > 0 { fail BadCall { msg: r.unsupported.clone() } }
 
-    let end = std.num.min(r.lines.matches.len(), offset + limit)
-    let last = std.u32.MAX
-    for k in std.num.min(offset, end)..end {
+    let count = r.lines.matches.len()
+    let start = std.num.min(offset, count)
+    let end = std.num.min(offset + limit, count)
+    let k = start
+    // of the current file: whether the lines around its matches are at hand, and where those
+    // that were not shown yet begin
+    let at_hand = false
+    let rest: u64 = 0
+    let changed: u64 = 0
+    while k < end && text.len() < MAX_ANSWER {
         let m = r.lines.matches[k]
-        if m.file != last {
+        let line = r.lines.line(m)
+        let follows = k > 0 && r.lines.matches[k - 1].file == m.file
+        let first = k == start || !follows
+        if first {
             if text.len() > 0 { text.push_byte('\n') }
             push_visible(mut text, ix.path(m.file), false)
             text.push_byte('\n')
-            last = m.file
+            at_hand = context && reader.read(ix, m.file)
+            if context && !at_hand { changed += 1 }
+            rest = if at_hand && follows { line_end(reader.contents(), r.lines.matches[k - 1].byte_offset) } else { 0 }
+        }
+        // the file is read a second time here, and may not be what it was
+        if at_hand {
+            let (from, number): (u64, u64) = if first { (0, 1) } else { (r.lines.matches[k - 1].byte_offset, r.lines.matches[k - 1].line) }
+            if !has_line(reader.contents(), m.byte_offset, line) || number + std.bytes.count_byte(reader.contents()[from..m.byte_offset], '\n') != m.line {
+                at_hand = false
+                changed += 1
+            }
+        }
+        if at_hand {
+            let data = reader.contents()
+            let from = lines_back(data, m.byte_offset, before, rest)
+            if !first && from > rest { text.push_str("--\n") }
+            push_context(mut text, data[from..m.byte_offset], m.line - std.bytes.count_byte(data[from..m.byte_offset], '\n'), before)
         }
         text.push_str("${m.line}: ")
-        let at = if m.span_count > 0 { r.lines.span_start(m, 0) } else { 0 }
-        push_line(mut text, r.lines.line(m), at)
+        push_line(mut text, line, if m.span_count > 0 { r.lines.span_start(m, 0) } else { 0 })
         text.push_byte('\n')
+        if at_hand {
+            let data = reader.contents()
+            let from = line_end(data, m.byte_offset)
+            // the next match shows itself, here or on the next page
+            let to = if k + 1 < count && r.lines.matches[k + 1].file == m.file { std.num.clamp(r.lines.matches[k + 1].byte_offset, from, data.len()) } else { data.len() }
+            rest = from + push_context(mut text, data[from..to], m.line + 1, after)
+        }
+        k += 1
     }
-    let shown = end - std.num.min(offset, end)
-    let rest = if r.lines.matches.len() == 0 {
-        "No line matches in ${r.filtered} files."
-    } else if r.lines.matches.len() > end {
-        "$shown lines, there are more: offset $end."
+    let shown = k - start
+    let answer = if count == 0 {
+        "No line matches in ${r.filtered} files.$hint"
+    } else if count > k {
+        "$shown matching lines, there are more: offset $k."
     } else {
-        "$shown lines, these are all${if offset > 0 { " that are left" } else { "" }}."
+        "$shown matching lines, these are all${if offset > 0 { " that are left" } else { "" }}."
     }
     let unread = if r.lines.unreadable > 0 { " ${r.lines.unreadable} files could not be read." } else { "" }
-    "$rest$unread${skipped_note(ix)}"
+    let bare = if changed > 0 { " $changed files changed during the search and are shown without context." } else { "" }
+    "$answer$unread$bare${skipped_note(ix)}"
 }
 
-/// Whether a character starts at `i`.
-priv fn starts_char(text: [u8], i: u64) -> bool { i >= text.len() || text[i] & 0xC0 != 0x80 }
+/// Whether a line that starts with `line` starts at `at`.
+priv fn has_line(data: [u8], at: u64, line: [u8]) -> bool {
+    at <= data.len() && starts_with_bytes(data[at..data.len()], line) && (at == 0 || data[at - 1] == '\n')
+}
+
+/// The start of the line after the one at `at`.
+priv fn line_end(data: [u8], at: u64) -> u64 { std.num.min(std.bytes.find_byte(data, std.num.min(at, data.len()), data.len(), '\n') + 1, data.len()) }
+
+/// The start of the `n`th line before the one that starts at `at`, or `least` if that is later.
+priv fn lines_back(data: [u8], at: u64, n: u64, least: u64) -> u64 {
+    let p = at
+    for _ in 0..n {
+        if p <= least { break }
+        p = match std.bytes.rfind_byte(data[least..p - 1], '\n') {
+            .Some(i) => least + i + 1,
+            .None => least,
+        }
+    }
+    p
+}
+
+/// Adds at most `most` lines of `data`, the first of which has the number `number`. Returns their
+/// length in `data`.
+priv fn push_context(mut out: std.bytes.Bytes, data: [u8], number: u64, most: u64) -> u64 {
+    let p: u64 = 0
+    for i in 0..most {
+        if p == data.len() { break }
+        let next = line_end(data, p)
+        let end = next
+        while end > p && (data[end - 1] == '\n' || data[end - 1] == '\r') { end -= 1 }
+        out.push_str("${number + i}- ")
+        push_line(mut out, data[p..end], 0)
+        out.push_byte('\n')
+        p = next
+    }
+    p
+}
+
+/// The first character that starts at `i` or later. In UTF-8 that is at most 3 bytes on; other
+/// text can be cut anywhere.
+priv fn char_at(text: [u8], i: u64) -> u64 {
+    for k in i..std.num.min(i + 4, text.len()) { if text[k] & 0xC0 != 0x80 { return k } }
+    std.num.min(i, text.len())
+}
 
 /// The line, or what is around `at` when it is long.
 priv fn push_line(mut out: std.bytes.Bytes, line: [u8], at: u64) {
@@ -381,9 +479,8 @@ priv fn push_line(mut out: std.bytes.Bytes, line: [u8], at: u64) {
     let to = line.len()
     if to > MAX_LINE_SHOWN {
         from = std.u64.saturating_sub(std.num.min(at, to), MAX_LINE_SHOWN / 3)
-        while !starts_char(line, from) { from += 1 }
-        to = std.num.min(from + MAX_LINE_SHOWN, to)
-        while !starts_char(line, to) { to += 1 }
+        from = char_at(line, from)
+        to = char_at(line, std.num.min(from + MAX_LINE_SHOWN, to))
     }
     if from > 0 { out.push_str("...") }
     push_visible(mut out, std.text.from_utf8_lossy(line[from..to]), true)

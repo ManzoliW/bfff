@@ -225,10 +225,15 @@ def results(program, d):
     check(found(query="caf")[0] == "café.txt" and grep(pattern="über") == "café.txt\n1: über\n", f"other letters: {found(query='caf')} {grep(pattern='über')}")
     check(s.call("find_files", query="ab " * 333)[2] is False and s.call("grep", pattern="x" * 1000)[2] is False, "as long as allowed")
     check(s.call("grep", pattern="qqzz")[1].startswith("No line matches in"), "nothing found")
+    # why nothing was found
+    hint = lambda **a: s.call("grep", **a)[1].partition("files.")[2]
+    check("without capital letters" in hint(pattern="netCLIENT") and hint(pattern="netQQZZ") == hint(pattern="qqzz") == hint(pattern="NetClient", filter="*.c") == hint(pattern="Über") == "", "a hint about case")
+    check("whole filter" in hint(pattern="export", filter="src/net/ src/ui/") and hint(pattern="qqzz", filter="src/net/") == "", "a hint about the filter")
     # nothing outside the folder
     check(grep(pattern="root:") == "", "links are not followed")
     long = grep(pattern="findme").splitlines()[1]
     check(long.startswith("2: ...é") and long.endswith("é...") and "findme" in long and len(long.encode()) < 230, f"long line: {long}")
+    check(grep(pattern="again", context=1) == "src/net/client.ts\n2- const x = 1\n3: // netclient again\n", "lines around a match")
     # pages
     lines, at = [], 0
     while True:
@@ -310,6 +315,119 @@ def garbage(program, d, seed):
     s.end()
 
 
+def with_context(files, pattern, before, after, limit, offset):
+    """What grep has to answer, made in a plain way: the text and where the next page starts.
+    `files`: names and contents, newest first; lines with the pattern are short."""
+    cut = lambda l: (l[:200] + b"..." if len(l) > 200 else l).decode()
+    places = [(name, lines, i) for name, text in files for lines in [text.split(b"\n")] for i, l in enumerate(lines) if pattern in l]
+    out, last, shown = "", None, -1
+    for k in range(offset, min(offset + limit, len(places))):
+        if len(out.encode()) >= 30_000:
+            return out, k
+        name, lines, i = places[k]
+        end = len(lines) - (lines[-1] == b"")
+        if name != last:
+            out += ("\n" if out else "") + name + "\n"
+            shown = max([j for n, _, j in places[max(k - 1, 0):k] if n == name], default=-1)
+        first = max(i - before, shown + 1)
+        if name == last and before + after and first > shown + 1:
+            out += "--\n"
+        stop = min([j for n, _, j in places[k + 1:k + 2] if n == name] + [end, i + after + 1])
+        for j in range(first, stop):
+            out += f"{j + 1}{':' if j == i else '-'} {cut(lines[j].rstrip(bytes([13])))}\n"
+        last, shown = name, stop - 1
+    return out, offset + limit if len(places) > offset + limit else None
+
+
+def context(program, seed):
+    """Lines around matches, on random files and pages."""
+    rng = random.Random(seed)
+    pages = 0
+    with tempfile.TemporaryDirectory() as d:
+        files = []
+        for i in range(12):
+            rare = rng.choice([2, 5, 40])
+            lines = [rng.choice([b"a needle", b"needle needle"]) if rng.randrange(rare) == 0 else rng.choice([b"", b"\tx = 1", b"other " * rng.randint(1, 60), "é ü".encode()])
+                     for _ in range(rng.choice([1, 2, 7, 60, 400]))]
+            text = b"".join(l + rng.choice([b"\n", b"\n", b"\r\n"]) for l in lines)
+            if rng.randrange(3) == 0: text = text.rstrip(b"\r\n") or b"x"
+            files.insert(0, (f"f{i}.txt", text))
+            p = os.path.join(d, f"f{i}.txt")
+            with open(p, "wb") as f: f.write(text)
+            os.utime(p, (1_700_000_000 + i,) * 2)
+        s = Server(program, d)
+        s.greet()
+        for before, after in [(0, 0), (1, 1), (2, 2), (30, 30), (0, 4), (3, 0), (1, 50)]:
+            for limit in [1, 7, 200]:
+                at = 0
+                for page in range(25):
+                    if at is None: break
+                    text, note, failed = s.call("grep", pattern="needle", limit=limit, offset=at, **({"context": before} if before == after else {"after": after} if not before else {"context": before, "after": after}))
+                    want, more = with_context(files, b"needle", before, after, limit, at)
+                    check(not failed and text == want, f"seed {seed}, context {before} {after}, limit {limit}, offset {at}: {text!r} instead of {want!r}")
+                    check((f"there are more: offset {more}." in note) if more else "these are all" in note, f"{note} instead of {more}")
+                    check("without context" not in note, note)
+                    pages, at = pages + 1, more
+                    if page == 5 and more: at += rng.randrange(100)
+        s.end()
+    check(pages > 20, f"only {pages} pages")
+
+
+def context_limits(program):
+    """Lines that are endless or no text, and what counts as too many."""
+    with tempfile.TemporaryDirectory() as d:
+        for name, text in {"a": b"x" * 9_000_000 + b"\nneedle 1\n" + b"\x80" * 300_000 + b"end", "b": b"\r\r\n\x1b[31m\r\nneedle 2\n\n\n", "c": b"needle 3"}.items():
+            with open(os.path.join(d, name), "wb") as f: f.write(text)
+        s = Server(program, d)
+        s.greet()
+        text = s.call("grep", pattern="needle 1", context=2)[0]
+        check(text.startswith("a\n1- " + "x" * 200 + "...\n2: needle 1\n3- \ufffd") and len(text) < 700, f"long lines: {len(text)} {text[:300]!r}")
+        check(s.call("grep", pattern="needle 2", context=9)[0] == "b\n1- \n2- \\x1B[31m\n3: needle 2\n4- \n5- \n", "control characters and empty lines")
+        check(s.call("grep", pattern="needle 3", context=9)[0] == "c\n1: needle 3\n", "a file of one line")
+        check(s.call("grep", pattern="needle 3", context=10**6)[2] is False and s.call("grep", pattern="needle", context=-1)[2] and s.call("grep", pattern="needle", context="x")[2], "how many lines")
+        s.end()
+
+
+def replaced_file(program):
+    """Another program keeps replacing a file. What the matches and the lines around them come
+    from must be one version of it, or there are no lines around them."""
+    versions = [b"abc\nneedle\nlast\n", b"\n\n\n\nneedle\nlast\n"[:17], b"one\nneedle\nmore\n", b"first\nneedle\nx\nx"[:17]]
+    check(len({len(v) for v in versions}) == 1, "all of one size, so that only their contents tell")
+    whole = {with_context([("f.txt", v)], b"needle", 30, 30, 50, 0)[0] for v in versions}
+    bare = {with_context([("f.txt", v)], b"needle", 0, 0, 50, 0)[0] for v in versions}
+    seen = [0, 0]
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=os.path.dirname(d)) as other:
+        def write(i):
+            with open(os.path.join(other, "f"), "wb") as f: f.write(versions[i % len(versions)])
+            os.rename(os.path.join(other, "f"), os.path.join(d, "f.txt"))
+
+        stop = threading.Event()
+
+        def replace():
+            i = 0
+            while not stop.is_set():
+                write(i)
+                i += 1
+
+        write(0)
+        s = Server(program, d)
+        s.greet()
+        writer = threading.Thread(target=replace, daemon=True)
+        writer.start()
+        end = time.monotonic() + 3
+        try:
+            while time.monotonic() < end:
+                text, note, failed = s.call("grep", pattern="needle", context=30)
+                alone = "without context" in note
+                check(not failed and (text in bare if alone else text in whole or text == ""), f"a mixture: {text!r} {note}")
+                seen[alone] += 1
+        finally:
+            stop.set()
+            writer.join()
+        s.end()
+    check(seen[0] > 100, f"{seen} answers with and without context")
+
+
 def shrinking_file(program):
     """Another program keeps emptying and rewriting a large file. Reading it through a memory map
     would end the server with a bus error."""
@@ -331,6 +449,8 @@ def shrinking_file(program):
         end = time.monotonic() + 3
         while time.monotonic() < end:
             check(not s.call("grep", pattern="absent")[2], "a grep while a file shrinks")
+            shown = s.call("grep", pattern="needle", context=1)[0]
+            check(shown in ("", "large.txt\n500001: needle\n", "large.txt\n500000- a line of text\n500001: needle\n"), f"context while a file shrinks: {shown!r}")
         stop.set()
         writer.join()
         check(s.call("grep", pattern="needle")[0] == "large.txt\n500001: needle\n", "a grep afterwards")
@@ -348,6 +468,10 @@ def main():
         results(program, d)
         for seed in range(3):
             garbage(program, d, seed)
+        for seed in range(12):
+            context(program, seed)
+        context_limits(program)
+        replaced_file(program)
         shrinking_file(program)
         s = Server(program, cwd=d)
         s.greet()
