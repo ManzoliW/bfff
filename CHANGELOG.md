@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-28
 
-New: **`bfff mcp`, an MCP server** that gives AI agents two tools, `find_files` and `grep`. They only read, and only below one folder. Every call lists the folder again, so results are never out of date and nothing has to watch the files. It needs no new dependency and no new capability. [How to set it up](./README.md#ai-agents).
+New: **`bfff mcp`, an MCP server** that gives AI agents two tools, `find_files` and `grep`. They only read, and only below one folder. Every call lists the folder again, so results are never out of date and nothing has to watch the files. It needs no new dependency and no new capability, and makes the program 0.2 MB bigger. [How to set it up](./README.md#ai-agents).
 
 ## 0.4.0 - 2026-12-28
 

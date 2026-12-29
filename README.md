@@ -255,7 +255,7 @@ When ranking alone, bfff is usually faster for the first page and usually slower
 
 With 4 threads, a process that builds the index and runs one file search peaks at **7.4–7.7 MB** on VS Code and **14.0–14.9 MB** on Linux. fff takes about 14 and 28 MB with the system allocator, 47–55 and 61–73 MB with mimalloc.
 
-The program is one file of 1.1 MB. The Rust test program is 11.2 MB, but that is not a fair comparison: it includes libgit2, LMDB and the file watcher, for features bfff does not have.
+The program is one file of 1.3 MB. The Rust test program is 11.2 MB, but that is not a fair comparison: it includes libgit2, LMDB and the file watcher, for features bfff does not have.
 
 ### How it was measured
 
