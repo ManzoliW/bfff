@@ -36,6 +36,8 @@ expect "a rule asks for the repository's own folder" 0 "2 matching lines in 2 fi
 
 # files
 tree; mkfifo t/pipe.txt t/pipe.blp;               expect "named pipes" 0 "$both" grep t needle
+tree; printf '\x7fELF\0\0 needle\n' > t/prog; (cat t/a.txt; head -c 300000 /dev/zero) > t/late
+expect "binary files without an extension" 0 "2 matching lines in 2 files (4 of 4" grep t needle
 tree; truncate -s 40G t/huge.blp t/huge.txt;      expect "files of 40 GB" 0 "2 matching lines in 2 files" grep t needle
 tree; ln -s /etc/passwd t/l.txt; ln -s / t/root;  expect "links are not followed" 0 "2 files indexed" find t txt
 tree; printf 'needle \033[2J\n' > t/c.txt;        expect "control characters in a line" 0 'needle \x1B[2J' grep t needle
@@ -63,6 +65,7 @@ expect "100 KB query" 1 "3 files indexed" find t "$(head -c 100000 /dev/zero | t
 
 # a saved content index (bench/fuzz_saved.py damages them in more ways)
 export XDG_CACHE_HOME=$work/cache
+tree; printf '\x7fELF\0\0 needle\n' > t/prog; XDG_CACHE_HOME=$work/cache2 expect "a binary file without an extension, with an index" 0 "2 matching lines in 2 files" grep t needle --indexed
 tree; expect "a new index" 0 "indexed the contents" grep t needle --indexed
 expect "a saved index" 0 "$both" grep t needle --indexed
 printf 'needle \033[2J\n' > t/a.txt; expect "a changed file" 0 'needle \x1B[2J' grep t needle --indexed

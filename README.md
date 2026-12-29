@@ -14,7 +14,7 @@ Typo-resistant path search and plain-text content search over an in-memory file 
 On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 6 CPUs](#benchmarks) with 4 threads:
 
 - **Fuzzy file search runs at 1.7–3.3x fff's speed**, because bfff ranks only the files that can still reach the page.
-- **The index builds at 2.6–3.7x fff's speed** since 0.4.0, and the process needs about half the memory.
+- **The index builds at 1.8–2.4x the speed of [released fff](#released-fff)** on the same 4 cores, of which fff uses two by design, and at 1.2–1.6x with the same number of threads. The process needs about half the memory.
 - **Grep that has to read every file is about even**: 0.92–1.16x with 4 threads and 0.90–1.08x with one, where fff is up to 11% faster.
 - **With a [content index](#content-index), most files need not be read.** fff's plugins always use one; in bfff it is an option. With one on each side, bfff was ready 2.2–3.5x sooner, found the first page at least 1.4x faster, and needed 44 MB instead of 221–275 on VS Code and 104 MB instead of 226–314 on Linux.
 - **Against other tools,** ripgrep takes 1.2–1.6x as long as `bfff grep`, and `rg --files | fzf` 1.9–2.9x as long as `bfff find` on a server and 3.1–4.9x on a laptop. [The numbers](#against-ripgrep-and-fzf).
@@ -148,13 +148,15 @@ fff's own MCP server can do more: regular expressions, lines around a match, dec
 
 Every number compares bfff with the real fff, built from the ported revision and called through a small Rust program (`bench/fffref`). Speed is fff's time divided by bfff's: above 1x, bfff is faster.
 
+One thing to know about the rows that build an index: fff has two folder walkers, and this program uses the one of a default build. **fff's releases use a faster one**, so against them bfff's lead is [smaller](#released-fff). File search and grep do not depend on the walker.
+
 **Range over 20 runs on 6 different CPUs, both repositories.** The two index rows are from the three runs of 0.4.0, on two of the CPUs. Older versions built it at 1.3–1.6x and 1.5–2.2x.
 
 | | 1 thread | 4 threads |
 |---|---:|---:|
 | Fuzzy file search | **2.4–4.3x** | **1.7–3.3x** |
-| Index build | **1.6–2.4x** | **2.6–3.7x** |
-| Index build, fff told to use every core | – | **1.7–2.4x** |
+| Index build, fff's default build | **1.6–2.4x** | **2.6–3.7x** |
+| The same, fff told to use every core | – | **1.7–2.4x** |
 | Grep, no match (reads every file) | **0.90–1.00x** | **0.92–1.16x** |
 | Grep, all matches | **0.95–1.08x** | **0.97–1.15x** |
 
@@ -184,13 +186,25 @@ Starting the program, building the index and answering one query:
 | Index, then one file search | 149 → 89.1, **1.68x** | 79.5 → 29.5, **2.70x** | 423 → 266, **1.59x** | 244 → 84.5, **2.89x** |
 | Index, then one grep of every file | 342 → 210, **1.63x** | 160 → 66.6, **2.40x** | 944 → 760, **1.24x** | 446 → 230, **1.94x** |
 
+<h3 id="released-fff">Against fff's released library</h3>
+
+The library that fff publishes for the ported revision, with its faster folder walker (`zlob`), measured by [`bench/released.py`](./bench/released.py) on the laptop. Milliseconds, fff → bfff with 4 threads on 4 cores:
+
+| | fff on the same 4 cores (2 threads) | fff with 4 threads (8 cores) |
+|---|---:|---:|
+| VS Code: index | 32.8 → 14.9, **2.20x** | 20.9 → 14.9, **1.41x** |
+| Linux: index | 92.7 → 42.7, **2.17x** | 66.5 → 42.7, **1.56x** |
+| VS Code: index of paths and contents | 306 → 101, **3.03x** | 201 → 101, **1.99x** |
+
+An earlier session gave 1.80x and 2.35x for the index on the same cores, and 1.16x and 1.44x with the same number of threads. The index of contents was not measured on Linux: the laptop has too little memory for a steady result.
+
 ### With a content index
 
 fff's Neovim plugin and MCP server also index the *contents* of all files when they start, so that a grep reads only files that can match. The tables above are without it. bfff does the same with `--content-index`, in [its own way](#content-index). 4 threads, milliseconds, fff → bfff, bfff 0.4.0 on the same EPYC 9355P, with fff using mimalloc as in its releases:
 
 | | VS Code | Linux |
 |---|---:|---:|
-| Until ready (index of paths and contents; fff also fills its file cache) | 355 → 117, **3.02x** | 1419 → 408, **3.48x** |
+| Until ready (index of paths and contents; fff's default build, which also fills its file cache) | 355 → 117, **3.02x** | 1419 → 408, **3.48x** |
 | A word that is nowhere | 0.38 → 0.038, **10x** | 9.05 → 0.085, **107x** |
 | `registerSingleton` / `netif_carrier_off` | 0.35 → 0.13, **2.6x** | 8.23 → 0.60, **14x** |
 | The same, mistyped, nowhere | 4.08 → 0.27, **15x** | 52.0 → 0.40, **130x** |
@@ -261,7 +275,7 @@ The program is one file of 1.3 MB. The Rust test program is 11.2 MB, but that is
 
 - [`bench/bench.py`](./bench/bench.py) on VS Code 1.151.1 and Linux 7.4. Both programs get the same cores and the same number of threads, and take turns: 10 rounds of 15 timed calls after a warm-up (20 rounds of 11 on the laptop), median of the rounds. Every output is compared first.
 - The queries are fff's own benchmark queries plus a typo, a mixed-case and a long path query. Per query, fuzzy search ranges from 0.93x to 8.2x.
-- fff: rustc 1.101.0, fat LTO, one codegen unit, default features. bfff: `blood build` with Blood 0.0.25, default options.
+- fff: rustc 1.101.0, fat LTO, one codegen unit, default features (its releases use `zlob` instead of the Rust folder walker). bfff: `blood build` with Blood 0.0.25, default options.
 - fff indexes on half of the cores by design, which is why there are two index rows.
 - Files are in the operating system's cache. fff's frecency, git status and file watcher were off, since bfff has no counterpart.
 - The EPYC 9355P is a virtual server that was also doing other work; both programs shared 4 of its 8 cores. The other server runs are on GitHub's machines.
@@ -306,7 +320,7 @@ The unit tests run on both the unoptimized and the optimized build. 0.3.1 also p
 
 The four grep checks also run with `--content-index` and with a saved index (`--indexed`), and must give the same output as fff.
 
-It also compares the index on 400 random folder trees with nested and broken repositories, worktrees, submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). In each of them, searches that look up sizes and times late must find the same as searches of the complete index. [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders and similar input, and checks that it answers in time and says what it could not read. [`bench/fuzz_saved.py`](./bench/fuzz_saved.py) saves content indexes, then changes the files in ways that are easy to miss (same size and time, swapped, renamed over, linked, rewritten while they are indexed) or damages the index, and compares every grep with one that uses no index.
+It also compares the index on 400 random folder trees with nested and broken repositories, worktrees, submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). In each of them, searches that look up sizes and times late must find the same as searches of the complete index. [`bench/fuzz_grep.py`](./bench/fuzz_grep.py) compares grep on 100 folders of random files, many of them binary, with fff running as in its plugins. [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders and similar input, and checks that it answers in time and says what it could not read. [`bench/fuzz_saved.py`](./bench/fuzz_saved.py) saves content indexes, then changes the files in ways that are easy to miss (same size and time, swapped, renamed over, linked, rewritten while they are indexed) or damages the index, and compares every grep with one that uses no index.
 
 The queries come from each repository's own paths and contents: substrings, subsequences, typos, case changes, several words, constraints and location suffixes. Queries that bfff rejects (see [what is ported](#what-is-ported)) are left out.
 
@@ -389,7 +403,7 @@ Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
 
 | Area | Ported | Not ported |
 |---|---|---|
-| Index | Parallel directory walk with fff's rules (dotfiles only inside a git repository, `.gitignore`, `.ignore`, `info/exclude` and the user's own ignore file, skipped dependency folders outside a repository), binary detection by extension, fff's index order | File watcher and incremental updates, index snapshots/layers, symlink following |
+| Index | Parallel directory walk with fff's rules (dotfiles only inside a git repository, `.gitignore`, `.ignore`, `info/exclude` and the user's own ignore file, skipped dependency folders outside a repository), binary detection by extension and, for grep, by NUL bytes, fff's index order | File watcher and incremental updates, index snapshots/layers, symlink following |
 | Query syntax | Fuzzy text and multi-part text, `*.ext`, `dir/`, `/dir/`, `!negation`, `type:`, `status:` (parsed), location suffixes (`file:12`, `file(3,4)`), backslash escapes | Glob constraints (`**/*.rs`, `{a,b}`): rejected with an error |
 | Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (64 x u8 lanes and 32 x u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
 | Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
@@ -400,7 +414,7 @@ Known differences inside the ported area:
 
 - Inside a git repository, fff's ranking also uses git status and recent commits, which bfff does not have. The checks above run on folders without a `.git`; the index is compared inside repositories too.
 - Files whose names are not valid UTF-8 are left out. fff indexes them with replacement characters.
-- In a submodule, bfff obeys the submodule's own `info/exclude`, as git does. fff does not.
+- fff's two folder walkers differ in details, and bfff follows the Rust one of a default build. Outside a git repository, released fff obeys `.gitignore` and bfff does not. In a submodule, bfff obeys the submodule's own `info/exclude`, as git and released fff do, but a default build of fff does not.
 - bfff does not read `core.worktree` and `core.bare` from a repository's configuration. When they put the working folder elsewhere, bfff indexes dotfiles and fff does not.
 - In smart case, mathematical and squared capital letters such as `ℝ` do not count as uppercase.
 - The query is split at ASCII whitespace only, and `!text` treats every non-ASCII character as a letter.
@@ -421,7 +435,7 @@ Known differences inside the ported area:
 - `mcp.blood` - The MCP server. Not from fff.
 - `bfff_tests.blood` - Unit tests (fff's and frizbee's own expectations where they apply).
 - `bfff_bench_tests.blood` - Benchmarks of the hot loops, for `blood bench bfff_bench_tests.blood`.
-- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `rivals.py`, `chart.py`, `fuzz_index.py`, `mcp.py`, `hostile.sh`, `corpora.sh`.
+- `bench/` - Rust reference harness around the real `fff-search` crate, generators, `verify.sh`, `bench.py`, `rivals.py`, `released.py`, `chart.py`, `fuzz_index.py`, `fuzz_grep.py`, `mcp.py`, `hostile.sh`, `corpora.sh`.
 - `assets/` - Logo, chart and social preview image.
 
 ## Contributing

@@ -102,9 +102,8 @@ pub linear struct ContentCache {
 }
 
 pub const MMAP_THRESHOLD: u64 = 4096
-/// Uncached files of this size or more are mapped for the one search instead of read
-/// (fff's `FRESH_MMAP_THRESHOLD` on Linux).
-const FRESH_MMAP_THRESHOLD: u64 = 262144
+/// Larger files are read and searched in pieces of this size, which stay in the processor's cache.
+const PIECE: u64 = 262144
 /// Files searched before the first fork of a parallel search.
 const FILES_BEFORE_FORK: u64 = 32
 /// Keeps the 32-bit offsets into `GrepLines` valid: a line has at most 512 bytes and spans.
@@ -123,7 +122,7 @@ pub fn Reader.new(ix: Index) -> Reader {
     path.push_str(ix.root)
     if ix.root.len() > 0 && !ix.root.ends_with("/") { path.push_byte('/') }
     let root = path.len()
-    Reader { path, root, data: std.bytes.Bytes.with_capacity(FRESH_MMAP_THRESHOLD) }
+    Reader { path, root, data: std.bytes.Bytes.with_capacity(PIECE) }
 }
 
 /// Opens an indexed file. The index holds regular files only, so a symbolic link in its place
@@ -659,26 +658,16 @@ priv fn possible(may: [u64], file: u32) -> bool { may.len() == 0 || (may[(file >
 priv fn picked(cache: ContentCache, some: [u32], filter: bool, k: u64) -> u32 { if filter { some[k] } else { cache.files[k] } }
 
 /// Searches one file and appends its matching lines (whole-file probe first, like fff).
-/// Cached files are searched in their mapping. Of the others, large ones are mapped for this
-/// search and small ones cost one `open`, one `pread` of the indexed size and one `close`.
+/// Cached files are searched in their mapping. Of the others, small ones cost one `open`, one
+/// `pread` of the indexed size and one `close`; large ones are read as a whole only once a piece of
+/// them matches. fff maps large files instead, and dies with a bus error when another program
+/// shortens one meanwhile.
 priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, order: u32, owner: u32, max_matches: u64, mut reader: Reader, mut out: GrepLines) needs { std.sys.Fs } {
     let fi = file.to_u64()
     let slot = cache.slot[fi].to_u64()
     if slot != 0 {
         let data = cache.maps[slot - 1].view_of()
         search_bytes(finder, data, max_matches, file, order, owner, mut out)
-        return
-    }
-    if ix.size[fi] >= FRESH_MMAP_THRESHOLD {
-        let mapped = try reader.map(ix, file)
-        match move mapped {
-            .Ok(m) => {
-                search_bytes(finder, m.view_of(), max_matches, file, order, owner, mut out)
-                let closed = try std.ReadMap.close(move m)
-                let _ = closed.is_ok()
-            },
-            .Err(_) => { out.unreadable += 1 },
-        }
         return
     }
     let opened = try reader.open(ix, file)
@@ -689,8 +678,28 @@ priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, o
             return
         },
     }
+    let size = ix.size[fi]
+    let overlap = finder.len() - 1
+    // a piece starts with the last bytes of the one before, where a match may have begun
+    if size > PIECE && overlap < PIECE / 2 {
+        let at: u64 = 0
+        let absent = true
+        while absent && at + overlap < size {
+            reader.data.clear()
+            let piece = try std.sys.Fs.read_at(fd, at, std.num.min(PIECE, size - at), mut reader.data)
+            let n = reader.data.len()
+            // an error shows again below; a shorter file ends here
+            if piece.is_err() || n <= overlap { break }
+            absent = finder.find(reader.data, 0, n) == n
+            at += n - overlap
+        }
+        if absent && at + overlap >= size {
+            std.sys.Fs.close_quiet(move fd)
+            return
+        }
+    }
     reader.data.clear()
-    let got = try std.sys.Fs.read_at(fd, 0, ix.size[fi], mut reader.data)
+    let got = try std.sys.Fs.read_at(fd, 0, size, mut reader.data)
     std.sys.Fs.close_quiet(move fd)
     if got.is_err() {
         out.unreadable += 1
@@ -699,9 +708,11 @@ priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, o
     search_bytes(finder, reader.data, max_matches, file, order, owner, mut out)
 }
 
+/// A file with a NUL byte is binary and has no lines to show. fff reads every file once after its
+/// scan to find out; here only the files with a match are checked.
 priv fn search_bytes(finder: Finder, data: [u8], max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) {
     let first = finder.find(data, 0, data.len())
-    if first < data.len() { let _ = search_buffer(finder, data, data.len(), first, max_matches, file, order, owner, mut out) }
+    if first < data.len() && std.bytes.find_byte(data, 0, data.len(), 0) == data.len() { let _ = search_buffer(finder, data, data.len(), first, max_matches, file, order, owner, mut out) }
 }
 
 pub fn grep(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {

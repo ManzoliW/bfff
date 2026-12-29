@@ -837,3 +837,37 @@ test "a folder tree: rules that span two folders, repositories, and a listing ag
         std.sys.Fs.remove_tree(top)?
     }
 }
+
+test "grep: large files are searched in pieces, and binary files not shown" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bfff-test")
+        let top = "/tmp/bfff-test-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(top)?
+        let size = 2 * PIECE + 50
+        let word: [u8] = "needle"
+        let places: Vec<u64> = [0, PIECE + 1000, 2 * PIECE, size - 6]
+        for k in 0..8 { places.push(PIECE - 7 + k); places.push(2 * PIECE - 13 + k) }
+        for at in places {
+            let text: Vec<u8> = Vec.filled(size, '.')
+            for i in 0..size / 100 { text[i * 100 + 99] = '\n' }
+            // may replace a line break
+            for i in 0..word.len() { text[at + i] = word[i] }
+            std.sys.Fs.write_atomic("$top/large.txt", text)?
+            text[if at == 0 { size - 1 } else { 5 }] = 0
+            std.sys.Fs.write_atomic("$top/binary", text)?
+            let ix = Index.build(top)?
+            let q = Query.parse("needle", true)
+            for mapped in [false, true] {
+                let cache = if mapped { ContentCache.new(ix) } else { ContentCache.none(ix) }
+                let reader = Reader.new(ix)
+                let r = grep(ix, mut cache, q, GrepOptions { page_limit: 10, max_matches_per_file: 0, threads: 1 }, mut reader)
+                ContentCache.close(move cache)
+                assert r.lines.matches.len() == 1
+                let m = r.lines.matches[0]
+                assert std.bytes.eq(ix.path(m.file), "large.txt")
+                assert m.byte_offset + m.col == at
+            }
+        }
+        std.sys.Fs.remove_tree(top)?
+    }
+}

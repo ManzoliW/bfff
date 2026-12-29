@@ -77,6 +77,9 @@ all=$WORK/result.txt; : > "$all"
 for seed in 1 2 3 4; do python3 "$HERE/fuzz_index.py" "$FFFREF" "$BFFF" $seed "$TREES" > "$WORK/trees$seed.log" 2>&1 & done; wait
 if [ "$(cat "$WORK"/trees?.log | grep -c ' 0 differ')" = 4 ]; then printf 'PASS  %-62s %s\n' "random trees: index at 1, 2, 8 and 16 threads" "$((TREES * 4)) trees" | tee -a "$all"
 else echo "FAIL  random trees: index" | tee -a "$all"; cat "$WORK"/trees?.log | cut -c1-600; fi
+for seed in 1 2 3 4; do python3 "$HERE/fuzz_grep.py" "$FFFREF" "$BFFF" $seed $((TREES / 4)) > "$WORK/greps$seed.log" 2>&1 & done; wait
+if [ "$(cat "$WORK"/greps?.log | grep -c ' 0 differ')" = 4 ]; then printf 'PASS  %-62s %s\n' "random files, many binary: grep, 1 and 4 threads and an index" "$((TREES / 4 * 4)) folders" | tee -a "$all"
+else echo "FAIL  random files: grep" | tee -a "$all"; cat "$WORK"/greps?.log | cut -c1-600; fi
 for dir in "$@"; do
   name=$(basename "$dir"); w=$WORK/$name; mkdir -p "$w"
   if [ -e "$dir/.git" ]; then echo "SKIP  $name: has .git (git boosts are not ported)"; continue; fi
