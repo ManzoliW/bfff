@@ -68,6 +68,13 @@ pub fn GrepLines.span_end(g: GrepLines, m: GrepMatch, k: u64) -> u64 {
     (g.spans[m.span_at.to_u64() + k] >> 16).to_u64()
 }
 
+/// Remembers which texts `find_each` found in `len` bytes.
+priv fn GrepLines.note(mut g: GrepLines, next: Vec<u64>, len: u64) {
+    for i in 0..std.num.min(next.len(), 64) {
+        if next[i] < len { g.present = g.present | (1u64 << i) }
+    }
+}
+
 /// Appends match `m` of `from`, copying its text and spans over.
 priv fn GrepLines.adopt(mut g: GrepLines, from: GrepLines, m: GrepMatch) {
     let moved = m
@@ -478,14 +485,26 @@ priv fn find_each(finders: Vec<Finder>, data: [u8], mut next: Vec<u64>) -> bool 
     any
 }
 
+/// What a buffer holds: a file or a part of one that starts with a line.
+@derive(Copy)
+priv struct Part {
+    file: u32
+    order: u32
+    owner: u32
+    /// Where the part starts in the file, and the number of its first line.
+    from: u64 = 0
+    line: u64 = 1
+}
+
 /// fff-grep's line loop plus `PlainTextSink` and `AhoCorasickSink`: one `GrepMatch` per matching
 /// line, with the line's display text and the places of the texts on it. `next` is what
-/// `find_each` left there for `buf`.
-priv fn search_buffer(finders: Vec<Finder>, buf: [u8], mut next: Vec<u64>, max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) -> u64 {
+/// `find_each` left there for `buf`. Returns the number of matches, at most `max_matches` if that
+/// is not 0.
+priv fn search_buffer(finders: Vec<Finder>, buf: [u8], mut next: Vec<u64>, max_matches: u64, part: Part, mut out: GrepLines) -> u64 {
     let len = buf.len()
     let pos: u64 = 0
     let counted: u64 = 0
-    let line_no: u64 = 1
+    let line_no = part.line
     let found: u64 = 0
     loop {
         let p = len
@@ -505,55 +524,68 @@ priv fn search_buffer(finders: Vec<Finder>, buf: [u8], mut next: Vec<u64>, max_m
             line_no += std.bytes.count_byte(buf[counted..ls], '\n')
             counted = ls
         }
-        // display bytes: terminators stripped, then cut to 512 bytes on a char boundary
-        let dend = line_end
-        while dend > ls && (buf[dend - 1] == '\n' || buf[dend - 1] == '\r') { dend -= 1 }
-        if dend - ls > MAX_LINE_DISPLAY_LEN {
-            let cut = ls + MAX_LINE_DISPLAY_LEN
-            while cut > ls && (buf[cut] & 0xC0) == 0x80 { cut -= 1 }
-            dend = cut
-        }
-        // Inside the display bytes, one text is shown at every place, also where it overlaps
-        // itself. Of several, the one that ends first is shown, the longest if there is a choice,
-        // and the search goes on behind it, like that of an Aho-Corasick automaton.
-        let span_at = out.spans.len()
-        let at = p
-        loop {
-            let start = len
-            let end = dend + 1
-            for i in 0..finders.len() {
-                if next[i] < at { next[i] = finders[i].find(buf, at, len) }
-                let e = next[i] + finders[i].len()
-                if e < end || (e == end && next[i] < start) {
-                    start = next[i]
-                    end = e
-                }
-            }
-            if end > dend { break }
-            out.spans.push((start - ls).to_u32() | ((end - ls).to_u32() << 16))
-            at = if finders.len() == 1 { start + 1 } else { end }
-        }
-        let span_count = out.spans.len() - span_at
-        let col: u64 = if span_count > 0 { (out.spans[span_at] & 0xFFFF).to_u64() } else { 0 }
-        let text_at = out.text.len()
-        out.text.push_bytes(buf[ls..dend])
-        out.matches.push(GrepMatch {
-            file,
-            order,
-            line: line_no,
-            col,
-            byte_offset: ls,
-            text_at: text_at.to_u32(),
-            text_len: (dend - ls).to_u32(),
-            span_at: span_at.to_u32(),
-            span_count: span_count.to_u32(),
-            owner,
-        })
+        show_line(finders, buf, ls, p, shown_end(buf, ls, without_break(buf, ls, line_end)), mut next, part, line_no, mut out)
         found += 1
         if max_matches != 0 && found >= max_matches { break }
         pos = line_end
     }
     found
+}
+
+/// The end of the line at `ls` that ends at `end`, without its line break.
+priv fn without_break(buf: [u8], ls: u64, end: u64) -> u64 {
+    let to = end
+    while to > ls && (buf[to - 1] == '\n' || buf[to - 1] == '\r') { to -= 1 }
+    to
+}
+
+/// Up to where the line at `ls` that ends at `end` is shown: 512 bytes, cut on a char boundary.
+priv fn shown_end(buf: [u8], ls: u64, end: u64) -> u64 {
+    if end - ls <= MAX_LINE_DISPLAY_LEN { return end }
+    let cut = ls + MAX_LINE_DISPLAY_LEN
+    while cut > ls && (buf[cut] & 0xC0) == 0x80 { cut -= 1 }
+    cut
+}
+
+/// Adds the line `buf[ls..dend]`, whose first match is at `first` or behind `dend`.
+priv fn show_line(finders: Vec<Finder>, buf: [u8], ls: u64, first: u64, dend: u64, mut next: Vec<u64>, part: Part, line: u64, mut out: GrepLines) {
+    // One text is shown at every place, also where it overlaps itself. Of several, the one that
+    // ends first is shown, the longest if there is a choice, and the search goes on behind it,
+    // like that of an Aho-Corasick automaton.
+    let len = buf.len()
+    let span_at = out.spans.len()
+    let at = first
+    loop {
+        let start = len
+        let end = dend + 1
+        for i in 0..finders.len() {
+            if next[i] < at { next[i] = finders[i].find(buf, at, len) }
+            let e = next[i] + finders[i].len()
+            if e < end || (e == end && next[i] < start) {
+                start = next[i]
+                end = e
+            }
+        }
+        if end > dend { break }
+        out.spans.push((start - ls).to_u32() | ((end - ls).to_u32() << 16))
+        at = if finders.len() == 1 { start + 1 } else { end }
+    }
+    let span_count = out.spans.len() - span_at
+    let col: u64 = if span_count > 0 { (out.spans[span_at] & 0xFFFF).to_u64() } else { 0 }
+    let text_at = out.text.len()
+    out.text.push_bytes(buf[ls..dend])
+    out.matches.push(GrepMatch {
+        file: part.file,
+        order: part.order,
+        line,
+        col,
+        byte_offset: part.from + ls,
+        text_at: text_at.to_u32(),
+        text_len: (dend - ls).to_u32(),
+        span_at: span_at.to_u32(),
+        span_count: span_count.to_u32(),
+        owner: part.owner,
+    })
 }
 
 priv fn has_newline_escape(t: [u8]) -> bool {
@@ -717,15 +749,15 @@ priv fn picked(cache: ContentCache, some: [u32], filter: bool, k: u64) -> u32 { 
 
 /// Searches one file and appends its matching lines (whole-file probe first, like fff).
 /// Cached files are searched in their mapping. Of the others, small ones cost one `open`, one
-/// `pread` of the indexed size and one `close`; large ones are read as a whole only once a piece of
-/// them matches. fff maps large files instead, and dies with a bus error when another program
-/// shortens one meanwhile.
+/// `pread` of the indexed size and one `close`; large ones are read in pieces. fff maps large files
+/// instead, and dies with a bus error when another program shortens one meanwhile.
 priv fn search_file(ix: Index, cache: ContentCache, finders: Vec<Finder>, mut next: Vec<u64>, file: u32, order: u32, owner: u32, max_matches: u64, mut reader: Reader, mut out: GrepLines) needs { std.sys.Fs } {
     let fi = file.to_u64()
+    let part = Part { file, order, owner }
     let slot = cache.slot[fi].to_u64()
     if slot != 0 {
         let data = cache.maps[slot - 1].view_of()
-        search_bytes(finders, data, mut next, max_matches, file, order, owner, mut out)
+        search_bytes(finders, data, mut next, max_matches, part, mut out)
         return
     }
     let opened = try reader.open(ix, file)
@@ -744,18 +776,32 @@ priv fn search_file(ix: Index, cache: ContentCache, finders: Vec<Finder>, mut ne
         let at: u64 = 0
         let absent = true
         while absent && at + overlap < size {
-            reader.data.clear()
-            let piece = try std.sys.Fs.read_at(fd, at, std.num.min(PIECE, size - at), mut reader.data)
+            let piece = try read_piece(fd, at, size, mut reader.data)
             let n = reader.data.len()
             // an error shows again below; a shorter file ends here
             if piece.is_err() || n <= overlap { break }
             absent = !find_each(finders, reader.data, mut next)
             at += n - overlap
         }
-        if absent && at + overlap >= size {
-            std.sys.Fs.close_quiet(move fd)
-            return
+        if !absent || at + overlap < size {
+            let before = (out.matches.len(), out.text.len(), out.spans.len(), out.present)
+            let got = try search_pieces(finders, fd, size, overlap, max_matches, part, mut next, mut reader.data, mut out)
+            let whole = match got {
+                .Ok(text) => text,
+                .Err(_) => {
+                    out.unreadable += 1
+                    false
+                },
+            }
+            if !whole {
+                out.matches.truncate(before.0)
+                out.text.truncate(before.1)
+                out.spans.truncate(before.2)
+                out.present = before.3
+            }
         }
+        std.sys.Fs.close_quiet(move fd)
+        return
     }
     reader.data.clear()
     let got = try std.sys.Fs.read_at(fd, 0, size, mut reader.data)
@@ -764,17 +810,95 @@ priv fn search_file(ix: Index, cache: ContentCache, finders: Vec<Finder>, mut ne
         out.unreadable += 1
         return
     }
-    search_bytes(finders, reader.data, mut next, max_matches, file, order, owner, mut out)
+    search_bytes(finders, reader.data, mut next, max_matches, part, mut out)
+}
+
+/// Replaces `data` by the piece of a file of `size` bytes that starts at `at`.
+priv fn read_piece(fd: std.os.Fd, at: u64, size: u64, mut data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    data.clear()
+    let _ = std.sys.Fs.read_at(fd, at, std.num.min(PIECE, size - at), mut data)?
+}
+
+/// Searches a large file, always from the start of a line on, so that no thread has to keep a buffer
+/// of the size of the file. False if the file is binary: what was found has to be taken back.
+priv fn search_pieces(finders: Vec<Finder>, fd: std.os.Fd, size: u64, overlap: u64, max_matches: u64, whole: Part, mut next: Vec<u64>, mut data: std.bytes.Bytes, mut out: GrepLines) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = whole
+    let before = out.matches.len()
+    while part.from < size {
+        read_piece(fd, part.from, size, mut data)?
+        let n = data.len()
+        // the file became shorter
+        if n == 0 { break }
+        if std.bytes.find_byte(data, 0, n, 0) < n { return false }
+        let found = out.matches.len() - before
+        let more = max_matches == 0 || found < max_matches
+        let end = n
+        if n == PIECE && part.from + n < size {
+            let .Some(last) = std.bytes.rfind_byte(data, '\n') else {
+                let .Some(to) = search_long_line(finders, fd, size, overlap, more, part, mut next, mut data, mut out)? else { return false }
+                part.from = to
+                part.line += 1
+                continue
+            }
+            end = last + 1
+        }
+        let lines = data.view_of()[0..end]
+        if find_each(finders, lines, mut next) {
+            out.note(next, end)
+            if more { let _ = search_buffer(finders, lines, mut next, if max_matches == 0 { 0 } else { max_matches - found }, part, mut out) }
+        }
+        part.from += end
+        part.line += std.bytes.count_byte(lines, '\n')
+    }
+    true
+}
+
+/// Searches a line that starts with the full piece in `data` and goes on behind it. Returns where the
+/// next line starts, or nothing if the file is binary.
+priv fn search_long_line(finders: Vec<Finder>, fd: std.os.Fd, size: u64, overlap: u64, show: bool, part: Part, mut next: Vec<u64>, mut data: std.bytes.Bytes, mut out: GrepLines) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = part.from
+    let end = at
+    let any = false
+    // whether there is more than carriage returns behind what is shown of the line
+    let cut = false
+    loop {
+        let n = data.len()
+        if std.bytes.find_byte(data, 0, n, 0) < n { return .None }
+        let to = std.bytes.find_byte(data, 0, n, '\n')
+        if find_each(finders, data.view_of()[0..to], mut next) {
+            out.note(next, to)
+            any = true
+        }
+        let text = without_break(data, 0, to)
+        cut = cut || (text > 0 && at + text > part.from + MAX_LINE_DISPLAY_LEN)
+        end = at + to
+        if to < n {
+            end += 1
+            break
+        }
+        if n < PIECE || end >= size { break }
+        at = end - overlap
+        read_piece(fd, at, size, mut data)?
+        // the file became shorter
+        if data.len() <= overlap { break }
+    }
+    if any && show {
+        data.clear()
+        let n = std.sys.Fs.read_at(fd, part.from, MAX_LINE_DISPLAY_LEN + 1, mut data)?
+        let dend = if cut { shown_end(data, 0, n) } else { without_break(data, 0, std.num.min(n, MAX_LINE_DISPLAY_LEN)) }
+        let line = data.view_of()[0..dend]
+        let _ = find_each(finders, line, mut next)
+        show_line(finders, line, 0, 0, dend, mut next, part, part.line, mut out)
+    }
+    .Some(end)
 }
 
 /// A file with a NUL byte is binary and has no lines to show. fff reads every file once after its
 /// scan to find out; here only the files with a match are checked.
-priv fn search_bytes(finders: Vec<Finder>, data: [u8], mut next: Vec<u64>, max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) {
+priv fn search_bytes(finders: Vec<Finder>, data: [u8], mut next: Vec<u64>, max_matches: u64, part: Part, mut out: GrepLines) {
     if !find_each(finders, data, mut next) || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return }
-    for i in 0..std.num.min(finders.len(), 64) {
-        if next[i] < data.len() { out.present = out.present | (1u64 << i) }
-    }
-    let _ = search_buffer(finders, data, mut next, max_matches, file, order, owner, mut out)
+    out.note(next, data.len())
+    let _ = search_buffer(finders, data, mut next, max_matches, part, mut out)
 }
 
 priv fn no_lines(filtered: u64, move unsupported: str) -> GrepResult { GrepResult { lines: GrepLines.new(), files_with_matches: 0, searched: 0, filtered, unsupported } }

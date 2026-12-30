@@ -471,6 +471,28 @@ def far_apart(program):
         s.end()
 
 
+def memory(program):
+    """Matches in large files do not make every thread keep a buffer of their size."""
+    with tempfile.TemporaryDirectory() as d:
+        # a search starts with the newest files, and several threads share those after the first 32
+        for i in range(52):
+            p = os.path.join(d, f"f{i}.txt")
+            with open(p, "wb") as f: f.write(b"filler\n" * 500_000 + b"needle\n" + b"filler\n" * 600_000 if i >= 40 else b"small\n")
+            os.utime(p, (1_800_000_000 - i,) * 2)
+        s = Server(program, d, "--threads", "8", env={**os.environ, "BLOOD_THREADS": "8"})  # also with fewer cores
+        s.greet()
+        for _ in range(30): check(s.call("grep", pattern="needle")[1] == "12 matching lines, these are all.", "large files")
+        if sys.platform == "darwin":  # no /proc: the peak is known once the server has ended, in bytes
+            s.p.stdin.close()
+            _, status, usage = os.wait4(s.p.pid, 0)
+            s.p.returncode = os.waitstatus_to_exitcode(status)
+            used = usage.ru_maxrss / 2**20
+        else:
+            with open(f"/proc/{s.p.pid}/status") as f: used = int(f.read().split("VmHWM:")[1].split()[0]) / 1024
+        check(used < 25, f"{used:.0f} MB for 12 files of 7.7 MB")
+        s.end()
+
+
 def context_limits(program):
     """Lines that are endless or no text, and what counts as too many."""
     with tempfile.TemporaryDirectory() as d:
@@ -571,6 +593,7 @@ def main():
         pages, missing, other_case = map(sum, zip(*(several_texts(program, seed) for seed in range(6))))
         check(missing > 20 and other_case > 20, f"{pages} pages, {missing} with absent texts, {other_case} with texts in another case")
         far_apart(program)
+        memory(program)
         context_limits(program)
         replaced_file(program)
         shrinking_file(program)

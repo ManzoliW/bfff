@@ -9,7 +9,7 @@
   <img alt="Linux kernel sources, 4 threads. Finding a file by name takes 67 ms with ripgrep and fzf, 29 ms with bfff. Searching every file for a word that is nowhere takes 314 ms with ripgrep, 255 ms with bfff and 100 ms with its saved index. The fuzzy search alone takes 24 ms in fff and 9.7 ms in bfff." src="./assets/speed-light.svg" width="760">
 </picture>
 
-Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 7,300 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
+Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 7,400 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
 
 On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 6 CPUs](#benchmarks) with 4 threads:
 
@@ -69,7 +69,7 @@ Or build it yourself with Blood 0.0.25 and Clang 16 or newer (on a Mac, with the
 ```sh
 git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
-blood test --release            # 40 tests (39 on Linux), on optimized code
+blood test --release            # 41 tests (40 on Linux), on optimized code
 blood build -o bfff-bin         # release build
 ```
 
@@ -156,9 +156,9 @@ The texts can have up to 1,000 bytes.
 - **Results are never out of date.** Every call lists the folder again. On the laptop below, with VS Code's 21,933 files, `find_files` answers in 8 ms and `grep` in 10–55 ms, with or without the lines around a match. The slowest is a pattern with capital letters that is not found: bfff then looks whether it is there in lower case, and says so.
 - **Lines around a match save opening files.** We asked Claude Code (Sonnet 5.6) four questions about small functions and their callers in VS Code's sources, twice each, with and without `context` and `after`. It opened files 7 times instead of 44 and took 108 seconds instead of 150. One question, about 13 places in 12 files, makes up most of that; for the other three it was 4 times instead of 12, and 51 seconds instead of 64. For questions about whole classes it opened the file either way.
 - **Several words in one call.** `or` shows the lines that a search for each word would show, each line once. The answer names the words that are nowhere. On the laptop, five words took 42 ms in one call and 188 ms in five. Claude Code uses it unasked: for two questions about many names, it made 27 searches instead of 54. The time and cost of the sessions stayed about the same, because it had already sent several searches at once.
-- **Nothing runs between calls**: no watcher, no index to refresh. The process then holds about 20 MB. After matches in very large files it is more, because each thread keeps a buffer of the largest file it has read: up to 140 MB on the laptop, with 16 threads and a source file of 8 MB in VS Code, or 79 MB with `--threads 4`.
+- **Nothing runs between calls**: no watcher, no index to refresh. After 150 searches of VS Code's sources with 16 threads, the process held 27 MB. Large files are searched in pieces. Only to show the lines around a match is a file read as a whole, one at a time.
 - **The tools only read**, and only files below the folder. bfff makes no network connections. [`SECURITY.md`](./SECURITY.md) has the details.
-- `--indexed` works as [for `grep`](#search-contents): a search that finds nothing took 18 ms instead of 41, and the process held up to 34 MB.
+- `--indexed` works as [for `grep`](#search-contents): a search that finds nothing took 18 ms instead of 41, and the process held up to 34 MB, or 69 MB while it built the index.
 - It speaks MCP 2026-07-28 and the four versions before it, over stdin and stdout.
 
 fff's own MCP server can do more: regular expressions, declarations, and ranking by git status and recent use.
