@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 - 2026-12-29
+
+New:
+
+- **`grep` of `bfff mcp` can look for several words at once**: `or` takes up to 20 texts next to `pattern`, and the answer has the lines with any of them. Each text has its own case, so the lines are those of one search for each. Words that are nowhere are named.
+- When `grep` finds nothing and the pattern has a `|`, the answer says that it is taken literally.
+- For Blood programs that use bfff as a package: `multi_grep`, a port of fff's search for several texts. CI compares it with fff's. `GrepLines.span_end` replaces `GrepResult.pattern_len`.
+
+Corrected: the README said that the process of `bfff mcp` holds about 20 MB between calls. That is only so without matches in very large files; it now says how much more it can be.
+
 ## 0.6.0 - 2026-12-29
 
 New in `bfff mcp`:

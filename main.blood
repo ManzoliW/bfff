@@ -5,7 +5,7 @@ namespace bfff
 // so both implementations can be diffed and timed with the same script.
 
 /// The same as in `package.blood`; CI compares them.
-const VERSION: str = "0.6.0"
+const VERSION: str = "0.7.0"
 
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood
@@ -15,7 +15,7 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff mcp [DIR]        [--indexed] [--threads N]
   bfff index DIR [--content-index]
   bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet] [--listed]
-  bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--content-index | --indexed]
+  bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--any] [--content-index | --indexed]
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
   bfff --version
@@ -91,6 +91,7 @@ priv struct Flags {
     current: str = ""
     quiet: bool = false
     listed: bool = false
+    any: bool = false
     content_index: bool = false
     indexed: bool = false
     lanes: Lanes
@@ -105,6 +106,8 @@ priv fn parse_flags(args: Vec<str>) -> Flags {
             f.quiet = true
         } else if a == "--listed" {
             f.listed = true
+        } else if a == "--any" {
+            f.any = true
         } else if a == "--content-index" {
             f.content_index = true
         } else if a == "--indexed" {
@@ -309,8 +312,13 @@ priv fn search_once(ix: Index, q: Query, listing: bool, o: SearchOptions) needs 
     let _ = r.hits.len().black_box()
 }
 
-priv fn grep_once(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut reader: Reader) needs { std.sys.Fs, std.tasks.Tasks } {
-    let r = grep(ix, mut cache, q, o, mut reader)
+/// The lines with any of `texts`, or if there are none, the answer to `q`.
+priv fn grep_either(ix: Index, mut cache: ContentCache, q: Query, texts: Vec<str>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
+    if texts.len() > 0 { multi_grep(ix, mut cache, texts, q.constraints, o, mut reader) } else { grep(ix, mut cache, q, o, mut reader) }
+}
+
+priv fn grep_once(ix: Index, mut cache: ContentCache, q: Query, texts: Vec<str>, o: GrepOptions, mut reader: Reader) needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = grep_either(ix, mut cache, q, texts, o, mut reader)
     let _ = r.lines.matches.len().black_box()
 }
 
@@ -368,9 +376,18 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let lines = text.lines()
     for li in 0..lines.len() {
         let line = lines[li]
-        let q = Query.parse(line, true)
+        let query = line
+        let texts: Vec<str> = []
+        if f.any {
+            // constraints and the texts, with tabs between them
+            let tab = std.bytes.find_byte(line, 0, line.len(), '\t')
+            query = "${line[0..tab]} x"
+            let rest = "${line[std.num.min(tab + 1, line.len())..line.len()]}"
+            for part: str in std.text.split(rest, "\t") { texts.push(part.clone()) }
+        }
+        let q = Query.parse(query, true)
         let o = GrepOptions { page_limit: f.limit, threads }
-        let r = grep(ix, mut cache, q, o, mut reader)
+        let r = grep_either(ix, mut cache, q, texts, o, mut reader)
         if r.unsupported.len() > 0 {
             out.push_str("U\t$line\t${r.unsupported}\n")
             continue
@@ -378,11 +395,11 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         let med: u64 = 0
         let min: u64 = 0
         if f.iters > 0 {
-            for w in 0..2 { grep_once(ix, mut cache, q, o, mut reader) }
+            for w in 0..2 { grep_once(ix, mut cache, q, texts, o, mut reader) }
             let times: Vec<u64> = Vec.with_capacity(f.iters)
             for it in 0..f.iters {
                 let t0 = std.perf.now_ns()
-                grep_once(ix, mut cache, q, o, mut reader)
+                grep_once(ix, mut cache, q, texts, o, mut reader)
                 times.push(std.perf.now_ns() - t0)
             }
             let (a, b) = median_min(mut times)
@@ -397,11 +414,7 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
                 out.push_bytes(ix.path(m.file))
                 out.push_str("\t${m.line}\t${m.col}\t${m.byte_offset}\t")
                 // highlight ranges, then length and FNV-1a hash of the (lossy UTF-8) line text
-                for j in 0..m.span_count.to_u64() {
-                    let start = r.lines.span_start(m, j)
-                    let end = std.num.min(start + r.pattern_len, m.text_len.to_u64())
-                    out.push_str("$start-$end;")
-                }
+                for j in 0..m.span_count.to_u64() { out.push_str("${r.lines.span_start(m, j)}-${r.lines.span_end(m, j)};") }
                 let shown = std.text.from_utf8_lossy(r.lines.line(m))
                 out.push_str("\t${shown.len()}\t${fnv1a(shown)}\n")
             }
