@@ -3,7 +3,7 @@ and that the tools find the same as the command line.
 
 usage: mcp.py BFFF [DIR]    DIR: a folder to compare on, besides the small one made here
 """
-import json, os, random, subprocess, sys, tempfile, threading, time
+import json, os, random, re, subprocess, sys, tempfile, threading, time
 
 NEW = "2026-07-28"
 OLD = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -284,9 +284,10 @@ def same_as_cli(program, d, seed, indexed):
         for _ in range(12):
             try:
                 with open(os.path.join(d, rng.choice(paths)), encoding="utf-8") as f:
-                    words = [w for w in f.read(20000).split() if w.isalnum() and len(w) > 3]
+                    start = f.read(20000)
             except (OSError, UnicodeDecodeError):
                 continue
+            words = [w for w in start.split() if w.isalnum() and len(w) > 3]
             if not words:
                 continue
             w = rng.choice(words)
@@ -295,11 +296,15 @@ def same_as_cli(program, d, seed, indexed):
             check(not failed and len(want) > 0 and same_lines(text, want), f"grep {w!r}: {note}")
             compared += 1
             # several words show the lines that one search for each shows
-            rare = [w for w in set(words) if len(w) > 9]
-            some = rng.sample(sorted(rare), min(len(rare), rng.randint(2, 4)))
-            each = [cli(program, "grep", d, w, "--limit", "0") for w in some]
-            if len(some) > 1 and sum(x.count("\n") for x in each) <= 2000:
-                want = {tuple(x.split(":", 2)[:2]) for x in "".join(each).splitlines()}
+            names = sorted(set(re.findall(r"\w{10,}", start)))
+            some, want, most = [], set(), rng.randint(2, 4)
+            for w in rng.sample(names, min(len(names), 8)):
+                if len(some) == most: break
+                lines = cli(program, "grep", d, w, "--limit", "0").splitlines()
+                if len(lines) <= 500:
+                    some.append(w)
+                    want |= {tuple(x.split(":", 2)[:2]) for x in lines}
+            if len(some) > 1:
                 got, at = [], 0
                 while at is not None:
                     text, note, _ = s.call("grep", pattern=some[0], limit=200, offset=at, **{"or": some[1:]})
@@ -309,7 +314,7 @@ def same_as_cli(program, d, seed, indexed):
                     at = int(note.split("offset ")[1].split(".")[0]) if "there are more" in note else None
                 check(len(set(got)) == len(got) and set(got) == want, f"grep {some}: {len(got)} lines instead of {len(want)}")
                 both += 1
-        check(compared > 5 and both > 2, f"only {compared} and {both} greps to compare")
+        check(compared > 5 and both > 5, f"only {compared} and {both} greps to compare")
         s.end()
 
 
