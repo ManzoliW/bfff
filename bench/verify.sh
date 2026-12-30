@@ -75,7 +75,7 @@ grep_pages() {
 grep_any() {
   # fff runs as its plugins do: only then it leaves out every file with a NUL byte. It counts the
   # files searched after its index has ruled some out, so those counts are cut off.
-  local cut='s/^(Q.*)(\t[0-9]+){4}$/\1/'
+  local cut=$'s/^(Q.*)(\t[0-9]+){4}$/\\1/' # a real tab: not every sed reads \t
   python3 "$HERE/gen_grep.py" "$dir" "$w/paths" $((GREP_N / 2)) 22 any > "$w/a50"
   head -n $((GREP_N / 5)) "$w/a50" > "$w/a1"; head -n 5 "$w/a50" > "$w/a1000000"
   for lim in 50 1 1000000; do
@@ -103,8 +103,8 @@ for dir in "$@"; do
   cut -f1 "$w/r.idx" > "$w/paths"
   python3 "$HERE/gen_queries.py" "$w/paths" "$FUZZY_N" 11 > "$w/q.txt"
   for part in matcher fuzzy pages current grep_pages grep_any; do
-    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
-    $part > "$w/$part.log" 2>&1 &
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n 2>/dev/null || sleep 1; done # macOS's bash 3.2 has no wait -n
+    { $part > "$w/$part.log" 2>&1; echo "$name: $part done at ${SECONDS}s"; } &
   done
   wait
   cat "$w"/{matcher,fuzzy,pages,current,grep_pages,grep_any}.log | tee -a "$all"

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+New: **Macs with Apple Silicon**, from macOS 15 on. A release also gets a ready-made program for them, `bfff-macos-arm64.tar.gz`, once the checks on an Apple Silicon Mac, the comparison with fff among them, have passed. [How it differs from Linux](./README.md#command-line).
+
+- Outside a git repository, bfff skips the folders in `Library` that fff skips on a Mac.
+- macOS opens paths of at most 1,023 bytes: as in fff, a folder past that is not read, and a file past it is listed but not searched.
+- For Blood programs that use bfff as a package: `Lanes` has a new variant, `Neon`, and `ContentIndex.build` and `build_and_save` now need `std.sys.Env`.
+- A root typed in another letter case or Unicode form than on disk is taken as the disk spells it, as in fff.
+- Threads are sized much as fff sizes them there: half of the cores walk folders and build the content index, and `grep` gets one thread for each core of the fastest kind (on a chip with two kinds of fast cores, fewer than fff takes). With all cores these were slower on an M3 Pro. File search still ranks names on all cores.
+
+Fixed, compared with fff:
+
+- **On aarch64, Apple Silicon included, fuzzy search gave other scores and results.** bfff used the AVX2 lane layout where fff uses a NEON one.
+- **A linked worktree counted as a repository when its record did not hold its real path**, such as after it was moved with `mv`, or when the record led there through a symbolic link.
+- Near the longest path that the system opens, bfff read ignore files, and counted repositories, that fff cannot open.
+
+New in the checks: they run on macOS too, without GNU tools (`bench/bench.py` and `bench/rivals.py` cannot pin cores there), and `bench/fuzz_index.py` writes the records of some linked worktrees as if these had been moved.
+
 ## 0.7.0 - 2026-12-29
 
 New:
