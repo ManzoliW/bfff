@@ -6,8 +6,9 @@ New: **Macs with Apple Silicon**, from macOS 15 on. A release also gets a ready-
 
 - Outside a git repository, bfff skips the folders in `Library` that fff skips on a Mac.
 - macOS opens paths of at most 1,023 bytes: as in fff, a folder past that is not read, and a file past it is listed but not searched.
-- For Blood programs that use bfff as a package: `Lanes` has a new variant, `Neon`.
+- For Blood programs that use bfff as a package: `Lanes` has a new variant, `Neon`, and `ContentIndex.build` and `build_and_save` now need `std.sys.Env`.
 - A root typed in another letter case or Unicode form than on disk is taken as the disk spells it, as in fff.
+- Threads are sized much as fff sizes them there: half of the cores walk folders and build the content index, and `grep` gets one thread for each core of the fastest kind (on a chip with two kinds of fast cores, fewer than fff takes). With all cores these were slower on an M3 Pro. File search still ranks names on all cores.
 
 Fixed, compared with fff:
 

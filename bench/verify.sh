@@ -104,7 +104,7 @@ for dir in "$@"; do
   python3 "$HERE/gen_queries.py" "$w/paths" "$FUZZY_N" 11 > "$w/q.txt"
   for part in matcher fuzzy pages current grep_pages grep_any; do
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n 2>/dev/null || sleep 1; done # macOS's bash 3.2 has no wait -n
-    $part > "$w/$part.log" 2>&1 &
+    { $part > "$w/$part.log" 2>&1; echo "$name: $part done at ${SECONDS}s"; } &
   done
   wait
   cat "$w"/{matcher,fuzzy,pages,current,grep_pages,grep_any}.log | tee -a "$all"
