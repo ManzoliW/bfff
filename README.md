@@ -59,7 +59,7 @@ What differs from Linux:
 
 - Outside a git repository, bfff also skips what fff skips on a Mac: caches and app data such as `Library/Caches` and `Library/Application Support`.
 - macOS opens paths of at most 1,023 bytes, not 4,095. As in fff, a folder past that is not read, and a file past it is listed but its contents are not searched.
-- It walks folders and builds the content index with half of the cores, and `grep` searches with one thread for each core of the fastest kind, unless `--threads` says otherwise. `BLOOD_THREADS` overrules both.
+- It walks folders and builds the content index with half of the cores, and `grep` searches with one thread for each core of the fastest kind, unless `--threads` says otherwise. `BLOOD_THREADS` replaces both defaults and caps `--threads`.
 - All [speed](#benchmarks) and memory numbers here are from Linux.
 
 ### Build
@@ -93,7 +93,7 @@ Prints `path:line:column:text`, at most 200 lines per file. `--limit 0` shows ev
 
 To search the same folder often, add `--indexed`. The first such command also saves an index of the files' contents in `~/.cache/bfff`, and later ones read only the files that can match or have changed since. The output is the same. The index is built again when more than 5% of the files have changed; you can delete it at any time.
 
-Both commands take `--limit N` (default: 50) and `--threads N`, the threads that search (default: all cores; on a Mac, the performance cores for `grep`), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
+Both commands take `--limit N` (default: 50) and `--threads N`, the threads that search (default: all cores; for `grep` on a Mac, one per core of the fastest kind), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
 
 ### Constraints
 
@@ -477,7 +477,7 @@ Bug reports and pull requests are welcome. Before you open one:
 
 ## Security
 
-`package.blood` limits the program to files, environment variables, its own output, threads and direct system calls. Blood code in it that started a process would not compile. Network code would only compile if it went through those system calls, which bfff uses for files and folders and, on a Mac, to count the performance cores. [`SECURITY.md`](./SECURITY.md) says what is in scope, what bfff does about hostile folder trees, and where the limits are.
+`package.blood` limits the program to files, environment variables, its own output, threads and direct system calls. Blood code in it that started a process would not compile. Network code would only compile if it went through those system calls, which bfff uses for files and folders and, on a Mac, to count the fastest cores. [`SECURITY.md`](./SECURITY.md) says what is in scope, what bfff does about hostile folder trees, and where the limits are.
 
 ## License
 
