@@ -5,7 +5,7 @@ namespace bfff
 // so both implementations can be diffed and timed with the same script.
 
 /// The same as in `package.blood`; CI compares them.
-const VERSION: str = "0.7.0"
+const VERSION: str = "0.8.0"
 
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood
@@ -15,7 +15,7 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff mcp [DIR]        [--indexed] [--threads N]
   bfff index DIR [--content-index]
   bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet] [--listed]
-  bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--any] [--content-index | --indexed]
+  bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--any] [--no-cache] [--content-index | --indexed]
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
   bfff --version
@@ -92,6 +92,7 @@ priv struct Flags {
     quiet: bool = false
     listed: bool = false
     any: bool = false
+    no_cache: bool = false
     content_index: bool = false
     indexed: bool = false
     lanes: Lanes
@@ -111,6 +112,8 @@ priv fn parse_flags(args: Vec<str>) -> Flags needs { std.sys.HostTelemetry } {
             f.listed = true
         } else if a == "--any" {
             f.any = true
+        } else if a == "--no-cache" {
+            f.no_cache = true
         } else if a == "--content-index" {
             f.content_index = true
         } else if a == "--indexed" {
@@ -379,7 +382,8 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let text = std.sys.Fs.read_text(f.queries)?
     let out = std.bytes.Bytes.new()
     let reader = Reader.new(ix)
-    let cache = ContentCache.new(ix)
+    // without the cache, files are read as by a process that searches once
+    let cache = if f.no_cache { ContentCache.none(ix) } else { ContentCache.new(ix) }
     if f.content_index { cache.use_index(ContentIndex.build(ix)) } else if f.indexed { use_saved_index(f, ix, mut cache) }
     let threads = grep_threads(f)
     let lines = text.lines()

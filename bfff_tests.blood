@@ -608,7 +608,7 @@ test "grep line engine: one match per line, 1-based lines, column of the first h
     let out = GrepLines.new()
     let needle: Vec<Finder> = [Finder.new("needle", true)]
     let next: Vec<u64> = [11]
-    let n = search_buffer(needle, src, mut next, 0, 7, 0, 0, mut out)
+    let n = search_buffer(needle, src, mut next, 0, Part { file: 7, order: 0, owner: 0 }, mut out)
     assert n == 2 && out.matches.len() == 2
     let a = out.matches[0]
     assert a.line == 2 && a.col == 5 && a.byte_offset == 6 && a.file == 7
@@ -618,11 +618,11 @@ test "grep line engine: one match per line, 1-based lines, column of the first h
     assert b.line == 5 && b.col == 5 && b.byte_offset == 37 && std.slice.eq(out.line(b), "last needle")
     let capped = GrepLines.new()
     next[0] = 11
-    assert search_buffer(needle, src, mut next, 1, 7, 0, 0, mut capped) == 1
+    assert search_buffer(needle, src, mut next, 1, Part { file: 7, order: 0, owner: 0 }, mut capped) == 1
     // overlapping occurrences are all reported, like fff's `for_each_occurrence`
     let over = GrepLines.new()
     next[0] = 1
-    assert search_buffer([Finder.new("aa", true)], "xaaax", mut next, 0, 0, 0, 0, mut over) == 1
+    assert search_buffer([Finder.new("aa", true)], "xaaax", mut next, 0, Part { file: 0, order: 0, owner: 0 }, mut over) == 1
     assert over.matches[0].span_count == 2 && over.span_start(over.matches[0], 1) == 2
 }
 
@@ -641,7 +641,7 @@ test "grep for several texts: the same lines and places as found one by one" (se
         }
         let next: Vec<u64> = Vec.filled(finders.len(), 0)
         let out = GrepLines.new()
-        if find_each(finders, text, mut next) { search_buffer(finders, text, mut next, 0, 0, 0, 0, mut out) }
+        if find_each(finders, text, mut next) { search_buffer(finders, text, mut next, 0, Part { file: 0, order: 0, owner: 0 }, mut out) }
         // line by line, trying every end and then every start
         let k: u64 = 0
         let from: u64 = 0
@@ -1125,6 +1125,81 @@ test "grep: large files are searched in pieces, and binary files not shown" {
                 assert std.bytes.eq(ix.path(m.file), "large.txt")
                 assert m.byte_offset + m.col == at
             }
+        }
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "grep: a large file gives the same in pieces as in one" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let (pid, nonce) = std.sys.Fs.temp_seed("bfff-test")
+        let top = "/tmp/bfff-test-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(top)?
+        let filler: Vec<u8> = Vec.filled(2 * PIECE, '.')
+        let words: [str] = ["needle", "dle.", "x", "é.", ".\r", "n"]
+        for round in 0..40 {
+            let texts: Vec<str> = []
+            for k in 0..1 + rng.below(3) { texts.push(words[rng.below(words.len())].clone()) }
+            let text: Vec<u8> = []
+            while text.len() < PIECE + round * PIECE / 20 {
+                let start = text.len()
+                let len = match rng.below(40) {
+                    0 | 5 => PIECE + rng.below(PIECE),
+                    1 => PIECE - 4 + rng.below(8),
+                    // the line break is about where a piece ends that starts with the file
+                    2 => (PIECE * 2 - 4 + rng.below(8) - start % PIECE) % PIECE,
+                    3 => 508 + rng.below(8),
+                    _ => rng.below(3000),
+                }
+                let long = len >= PIECE
+                text.push_bytes(filler[0..len])
+                for k in 0..rng.below(3) {
+                    let word: [u8] = if rng.below(2) == 0 { texts[rng.below(texts.len())] } else { words[rng.below(words.len())] }
+                    let at = match rng.below(4) {
+                        0 => rng.below(if long { 520 } else { len + 1 }),
+                        1 => 500 + rng.below(16),
+                        2 => len - std.num.min(len, rng.below(9)),
+                        // where the first piece of a long line ends
+                        _ => PIECE - rng.below(word.len() + 1),
+                    }
+                    if at + word.len() <= len {
+                        for i in 0..word.len() { text[start + at + i] = word[i] }
+                    }
+                }
+                // carriage returns at the end are not shown, however many there are
+                if len > 0 && rng.below(if long { 2 } else { 8 }) == 0 {
+                    let from = if len > 520 { 500 + rng.below(16) } else { rng.below(len) }
+                    for i in from..len { text[start + i] = '\r' }
+                    if rng.below(2) == 0 { text[start + from + rng.below(len - from)] = '.' }
+                }
+                if rng.below(20) != 0 || text.len() < PIECE { text.push('\n') }
+            }
+            if rng.below(5) == 0 { text[rng.below(text.len())] = 0 }
+            std.sys.Fs.write_atomic("$top/large.txt", text)?
+            let ix = Index.build(top)?
+            let o = GrepOptions { page_limit: 100000, max_matches_per_file: rng.below(3) * rng.below(20), threads: 1 }
+            let reader = Reader.new(ix)
+            let none: Vec<Constraint> = []
+            let mapped = ContentCache.new(ix)
+            let whole = multi_grep(ix, mut mapped, texts, none, o, mut reader)
+            // searched in its mapping
+            assert reader.contents().len() == 0
+            ContentCache.close(move mapped)
+            let unmapped = ContentCache.none(ix)
+            let pieces = multi_grep(ix, mut unmapped, texts, none, o, mut reader)
+            ContentCache.close(move unmapped)
+            assert pieces.lines.matches.len() == whole.lines.matches.len() && pieces.lines.present == whole.lines.present
+            assert pieces.files_with_matches == whole.files_with_matches && pieces.lines.unreadable == 0
+            for k in 0..whole.lines.matches.len() {
+                let (a, b) = (pieces.lines.matches[k], whole.lines.matches[k])
+                assert a.line == b.line && a.col == b.col && a.byte_offset == b.byte_offset && a.span_count == b.span_count
+                assert std.slice.eq(pieces.lines.line(a), whole.lines.line(b))
+                for j in 0..a.span_count.to_u64() {
+                    assert pieces.lines.span_start(a, j) == whole.lines.span_start(b, j) && pieces.lines.span_end(a, j) == whole.lines.span_end(b, j)
+                }
+            }
+            assert reader.contents().len() <= PIECE
         }
         std.sys.Fs.remove_tree(top)?
     }

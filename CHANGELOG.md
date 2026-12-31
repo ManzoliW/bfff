@@ -1,14 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2026-12-30
 
-New: **Macs with Apple Silicon**, from macOS 15 on. A release also gets a ready-made program for them, `bfff-macos-arm64.tar.gz`, once the checks on an Apple Silicon Mac, the comparison with fff among them, have passed. [How it differs from Linux](./README.md#command-line).
+New: **Macs with Apple Silicon**, from macOS 15 on, by [Lucian Fialho](https://github.com/lucianfialho) in [#12](https://github.com/ManzoliW/bfff/pull/12). A release also gets a ready-made program for them, `bfff-macos-arm64.tar.gz`, once the checks on an Apple Silicon Mac, the comparison with fff among them, have passed. [How it differs from Linux](./README.md#command-line).
 
 - Outside a git repository, bfff skips the folders in `Library` that fff skips on a Mac.
 - macOS opens paths of at most 1,023 bytes: as in fff, a folder past that is not read, and a file past it is listed but not searched.
-- For Blood programs that use bfff as a package: `Lanes` has a new variant, `Neon`, and `ContentIndex.build` and `build_and_save` now need `std.sys.Env`.
 - A root typed in another letter case or Unicode form than on disk is taken as the disk spells it, as in fff.
 - Threads are sized much as fff sizes them there: half of the cores walk folders and build the content index, and `grep` gets one thread for each core of the fastest kind (on a chip with two kinds of fast cores, fewer than fff takes). With all cores these were slower on an M3 Pro. File search still ranks names on all cores.
+
+Improved: **`bfff mcp` needs much less memory after matches in large files**: 27 MB instead of 139 after 150 searches of VS Code's sources with 16 threads, and 32 instead of 139 with `--indexed`. bfff now searches files over 256 KiB in pieces also when they match. Before, every thread kept a buffer of the largest file it had read. The results are the same. In a folder of large files, listing all lines with a word took up to 27% less time; other searches take as long as before.
 
 Fixed, compared with fff:
 
@@ -16,7 +17,13 @@ Fixed, compared with fff:
 - **A linked worktree counted as a repository when its record did not hold its real path**, such as after it was moved with `mv`, or when the record led there through a symbolic link.
 - Near the longest path that the system opens, bfff read ignore files, and counted repositories, that fff cannot open.
 
-New in the checks: they run on macOS too, without GNU tools (`bench/bench.py` and `bench/rivals.py` cannot pin cores there), and `bench/fuzz_index.py` writes the records of some linked worktrees as if these had been moved.
+For Blood programs that use bfff as a package: `Lanes` has a new variant, `Neon`, and `ContentIndex.build` and `build_and_save` now need `std.sys.Env`.
+
+New in the checks:
+
+- They run on macOS too, without GNU tools (`bench/bench.py` and `bench/rivals.py` cannot pin cores there).
+- `bench/fuzz_index.py` writes the records of some linked worktrees as if these had been moved.
+- A generated test compares large files searched in pieces and as a whole, `bench/fuzz_grep.py` has lines longer than a piece, and `bench/mcp.py` limits the memory of the server.
 
 ## 0.7.0 - 2026-12-29
 

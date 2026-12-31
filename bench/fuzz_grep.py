@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare grep with fff's on random files, many of them binary, small and large.
+"""Compare grep with fff's on random files, many of them binary, small and large, some with very long lines.
 
 fff looks for NUL bytes in every file after its scan and leaves those files out; bfff looks only in
 the files with a match. fff runs as its plugins do (--product), so that this check takes place.
@@ -19,7 +19,14 @@ SEVERAL = "\tneedle\tother\n\tNeedle\tzebra crossing\tabsent\n*.rs\tedl\tneed\tn
 def contents():
     size = rng.choice(SIZES) if rng.random() < 0.6 else rng.randint(1, 400000)
     out = bytearray()
-    while len(out) < size: out += b" ".join(rng.choices(WORDS, k=rng.randint(1, 9))) + rng.choice([b"\n", b"\n", b"\r\n", b"\n\n"])
+    long_lines = rng.random() < 0.3
+    while len(out) < size:
+        out += b" ".join(rng.choices(WORDS, k=rng.randint(1, 9)))
+        if long_lines and rng.random() < 0.05:
+            # one that is cut inside a character, or longer than the pieces in which bfff reads
+            out += rng.choice([b"", b" needle", "é".encode() * 300, b"x" + "é".encode() * 300, b"\r" * 600])
+            out += b"-" * rng.choice([rng.randint(400, 600), 262144, rng.randint(200000, 600000)]) + rng.choice([b"", b"needle", b"x=1", b"\r" * 700])
+        out += rng.choice([b"\n", b"\n", b"\r\n", b"\n\n"])
     if rng.random() < 0.5: del out[size:]
     for _ in range(rng.choice([0, 0, 0, 1, 1, 3])):
         out[min(len(out) - 1, rng.choice([0, 16384, 262144, 2097152, len(out), rng.randrange(len(out))]))] = 0
@@ -43,7 +50,7 @@ for i in range(count):
         with open(os.path.join(d, ".several"), "w") as h: h.write(SEVERAL)
         for limit, several in itertools.product(("50", "1", "1000000"), (False, True)):
             want = matches(fff, "grep", d, "--limit", limit, "--product", several=several); found += len(want)
-            for how in (["--threads", "1"], ["--threads", "4"], ["--content-index"]):
+            for how in (["--threads", "1"], ["--threads", "4"], ["--content-index"], ["--threads", "2", "--no-cache"]):
                 if matches(new, "grep", d, "--limit", limit, *how, several=several) != want: differ += 1; print(f"DIFFERENT: seed {seed}, folder {i}, page of {limit}, {how}, several texts: {several}")
 print(f"seed {seed}: {count} folders, {binary} binary files, {found} matches, {differ} differ")
 sys.exit(differ > 0 or binary == 0 or found == 0)
