@@ -475,6 +475,8 @@ Bug reports and pull requests are welcome. Before you open one:
 - If you change the MCP server, `python3 bench/mcp.py PROGRAM` must pass.
 - If you claim a speedup, include `bench/bench.py` results from before and after.
 
+Thanks to [Lucian Fialho](https://github.com/lucianfialho), who brought bfff to Macs with Apple Silicon ([#12](https://github.com/ManzoliW/bfff/pull/12)).
+
 ## Security
 
 `package.blood` limits the program to files, environment variables, its own output, threads and direct system calls. Blood code in it that started a process would not compile. Network code would only compile if it went through those system calls, which bfff uses for files and folders and, on a Mac, to count the fastest cores. [`SECURITY.md`](./SECURITY.md) says what is in scope, what bfff does about hostile folder trees, and where the limits are.
